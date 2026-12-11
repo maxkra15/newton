@@ -271,6 +271,109 @@ def test_column_collapse(test, device):
     np.testing.assert_array_equal(state_0.explicit_mpm.particle_volume_ratio.numpy(), 1.0)
 
 
+def test_shape_collisions(test, device):
+    """Rest soil on a static ground plane and push it with a moving kinematic box.
+
+    A column between roller walls settles on a ground plane inside the
+    domain, whose bottom face is free, with the geostatic vertical stress at
+    its base and without sinking into the plane by more than half a cell. A
+    kinematic box driven into a cohesive block through its body pose and
+    velocity displaces the soil ahead of it, and no particle stays deep inside
+    the box.
+    """
+    voxel_size, spacing, depth = 0.025, 0.0125, 0.05
+    plane_height, block = 0.1, (0.1, depth, 0.1)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+    SolverExplicitMPM.register_custom_attributes(builder)
+    builder.add_ground_plane(height=plane_height)
+    builder.add_particle_grid(
+        pos=wp.vec3(0.5 * spacing, 0.5 * spacing, plane_height + 0.5 * spacing),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=round(block[0] / spacing),
+        dim_y=round(block[1] / spacing),
+        dim_z=round(block[2] / spacing),
+        cell_x=spacing,
+        cell_y=spacing,
+        cell_z=spacing,
+        mass=_DENSITY * spacing**3,
+        jitter=0.0,
+        radius_mean=0.5 * spacing,
+    )
+    model = builder.finalize(device=device)
+    solver = SolverExplicitMPM(
+        model,
+        SolverExplicitMPM.Config(
+            domain_lower=(0.0, 0.0, 0.0),
+            domain_upper=(block[0], depth, 0.3),
+            voxel_size=voxel_size,
+            boundary_lower=(_BC.SLIP, _BC.SLIP, _BC.FREE),
+            boundary_upper=(_BC.SLIP, _BC.SLIP, _BC.FREE),
+            local_damping=0.7,
+        ),
+    )
+    state = model.state()
+    solver.initialize_geostatic_stress(state, plane_height + block[2])
+    _simulate(solver, state, duration=0.2, frame_count=10)
+    q = state.particle_q.numpy()
+    test.assertGreater(q[:, 2].min(), plane_height - 0.5 * voxel_size)
+    test.assertLess(_kinetic_energy(model, state), 1.0e-6)
+    base = q[:, 2] < plane_height + spacing
+    test.assertAlmostEqual(
+        state.explicit_mpm.particle_stress.numpy()[base, 2, 2].mean()
+        / (-_DENSITY * _GRAVITY * (block[2] - 0.5 * spacing)),
+        1.0,
+        delta=0.05,
+    )
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+    SolverExplicitMPM.register_custom_attributes(builder)
+    half = 0.05
+    body = builder.add_body(xform=wp.transform((0.1 - half, 0.5 * depth, half), wp.quat_identity()), is_kinematic=True)
+    builder.add_shape_box(body, hx=half, hy=depth, hz=half)
+    builder.add_particle_grid(
+        pos=wp.vec3(0.1 + 0.5 * spacing, 0.5 * spacing, 0.5 * spacing),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0),
+        dim_x=round(0.2 / spacing),
+        dim_y=round(depth / spacing),
+        dim_z=round(0.1 / spacing),
+        cell_x=spacing,
+        cell_y=spacing,
+        cell_z=spacing,
+        mass=_DENSITY * spacing**3,
+        jitter=0.0,
+        radius_mean=0.5 * spacing,
+    )
+    model = builder.finalize(device=device)
+    model.explicit_mpm.cohesion.fill_(5.0e3)
+    solver = SolverExplicitMPM(
+        model,
+        SolverExplicitMPM.Config(
+            domain_lower=(0.0, 0.0, 0.0),
+            domain_upper=(0.5, depth, 0.2),
+            voxel_size=voxel_size,
+            boundary_lower=(_BC.SLIP, _BC.SLIP, _BC.FIXED),
+            boundary_upper=(_BC.SLIP, _BC.SLIP, _BC.FREE),
+        ),
+    )
+    state = model.state()
+    solver.initialize_geostatic_stress(state, 0.1)
+    x0 = state.particle_q.numpy()[:, 0].copy()
+    speed, frame_dt = 0.5, 0.01
+    state.body_qd.assign(np.array([[speed, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+    box_x = 0.1 - half
+    for _ in range(10):
+        solver.step(state, state, None, None, frame_dt)
+        box_x += speed * frame_dt
+        state.body_q.assign(np.array([[box_x, 0.5 * depth, half, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
+    q = state.particle_q.numpy()
+    test.assertTrue(np.all(np.isfinite(q)))
+    test.assertLess(np.count_nonzero((q[:, 0] < box_x + half - voxel_size) & (q[:, 2] < 2.0 * half - voxel_size)), 1)
+    ahead = (x0 < 0.15) & (q[:, 2] < half)
+    test.assertGreater((q[ahead, 0] - x0[ahead]).mean(), 0.5 * speed * 10 * frame_dt)
+
+
 def test_invalid_configuration(test, device):
     """Reject domains, settings, and materials that the solver cannot simulate."""
     model = _build_block(device, size=(0.2, 0.2, 0.2), spacing=0.05)
@@ -319,6 +422,7 @@ add_function_test(TestExplicitMPMQuasiStatic, "test_invalid_configuration", test
 for name, func in (
     ("test_affine_velocity_transfer", test_affine_velocity_transfer),
     ("test_column_collapse", test_column_collapse),
+    ("test_shape_collisions", test_shape_collisions),
 ):
     add_function_test(TestExplicitMPMDynamic, name, func, devices=devices)
 

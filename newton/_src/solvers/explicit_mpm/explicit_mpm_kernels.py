@@ -32,7 +32,22 @@ from __future__ import annotations
 
 import warp as wp
 
-from ...geometry import ParticleFlags
+from ...geometry import GeoType, ParticleFlags
+from ...geometry.kernels import (
+    sdf_box,
+    sdf_box_grad,
+    sdf_capsule,
+    sdf_capsule_grad,
+    sdf_cone,
+    sdf_cone_grad,
+    sdf_cylinder,
+    sdf_cylinder_grad,
+    sdf_ellipsoid,
+    sdf_ellipsoid_grad,
+    sdf_sphere,
+    sdf_sphere_grad,
+)
+from ...math import velocity_at_point
 from .mohr_coulomb import update_stress
 
 BOUNDARY_FREE = wp.constant(0)
@@ -42,6 +57,18 @@ BOUNDARY_FRICTION = wp.constant(3)
 
 _MIN_APIC_INERTIA = wp.constant(1.0e-6)
 """Lower bound of the APIC inertia tensor diagonal, relative to the squared cell size."""
+
+_CONTACT_RADIUS_FACTOR = wp.constant(1.5)
+"""Particles closer to a collider than this factor times their radius touch it."""
+
+_CONTACT_SUPPORT = wp.constant(1.0)
+"""Distance from a collider, in cells, within which grid nodes of touching material take part in its contact.
+
+The contact force of material resting on a shape spreads over the nodes whose
+basis functions overlap the shape surface. One cell keeps the stresses of
+material placed in equilibrium on a shape within a few percent on average,
+while letting the material next to the shape compress under load.
+"""
 
 
 @wp.struct
@@ -96,6 +123,16 @@ def _axis_basis(xi: float, cell_count: int):
 @wp.func
 def _grid_coordinates(grid: GridData, x: wp.vec3):
     return (x - grid.lower) * grid.inv_cell_size
+
+
+@wp.func
+def _node_coordinate(node: int, cell_count: int):
+    """Greville abscissa of a node along an axis, in cell units."""
+    if node == 0:
+        return 0.0
+    if node == cell_count + 1:
+        return float(cell_count)
+    return float(node) - 0.5
 
 
 @wp.func
@@ -243,6 +280,177 @@ def update_grid_velocity(
         friction_lower,
         friction_upper,
     )
+
+
+@wp.func
+def _shape_distance(geo_type: int, scale: wp.vec3, source: wp.handle, x: wp.vec3, max_distance: float):
+    """Signed distance and outward normal of a point in a shape's frame, positive outside.
+
+    Planes are solid below their surface within their extent; points farther
+    than ``max_distance`` from a mesh count as outside.
+    """
+    d = float(1.0e10)
+    n = wp.vec3(0.0, 0.0, 1.0)
+    if geo_type == GeoType.PLANE:
+        if (scale[0] <= 0.0 or wp.abs(x[0]) <= 0.5 * scale[0]) and (scale[1] <= 0.0 or wp.abs(x[1]) <= 0.5 * scale[1]):
+            d = x[2]
+    elif geo_type == GeoType.SPHERE:
+        d = sdf_sphere(x, scale[0])
+        n = sdf_sphere_grad(x, scale[0])
+    elif geo_type == GeoType.BOX:
+        d = sdf_box(x, scale[0], scale[1], scale[2])
+        n = sdf_box_grad(x, scale[0], scale[1], scale[2])
+    elif geo_type == GeoType.CAPSULE:
+        d = sdf_capsule(x, scale[0], scale[1], 2)
+        n = sdf_capsule_grad(x, scale[0], scale[1], 2)
+    elif geo_type == GeoType.CYLINDER:
+        d = sdf_cylinder(x, scale[0], scale[1], 2, -1.0, scale[2])
+        n = sdf_cylinder_grad(x, scale[0], scale[1], 2, -1.0, scale[2])
+    elif geo_type == GeoType.CONE:
+        d = sdf_cone(x, scale[0], scale[1], 2)
+        n = sdf_cone_grad(x, scale[0], scale[1], 2)
+    elif geo_type == GeoType.ELLIPSOID:
+        d = sdf_ellipsoid(x, scale)
+        n = sdf_ellipsoid_grad(x, scale)
+    elif geo_type == GeoType.MESH or geo_type == GeoType.CONVEX_MESH:
+        min_scale = wp.min(wp.min(wp.abs(scale[0]), wp.abs(scale[1])), wp.abs(scale[2]))
+        query = wp.mesh_query_point_sign_normal(source, wp.cw_div(x, scale), max_distance / min_scale)
+        if query.result:
+            closest = wp.cw_mul(wp.mesh_eval_position(source, query.face, query.u, query.v), scale)
+            delta = x - closest
+            d = wp.length(delta) * query.sign
+            n = wp.normalize(delta) * query.sign
+    return d, n
+
+
+@wp.struct
+class ColliderData:
+    """Shapes that particles collide with, and the body state that moves them."""
+
+    shapes: wp.array[wp.int32]
+    """Indices of the collider shapes."""
+    shape_body: wp.array[wp.int32]
+    shape_transform: wp.array[wp.transform]
+    shape_type: wp.array[wp.int32]
+    shape_scale: wp.array[wp.vec3]
+    shape_source_ptr: wp.array[wp.handle]
+    shape_collision_radius: wp.array[float]
+    shape_material_mu: wp.array[float]
+    body_q: wp.array[wp.transform]
+    body_qd: wp.array[wp.spatial_vector]
+    body_com: wp.array[wp.vec3]
+
+
+@wp.func
+def _collider_contact(colliders: ColliderData, collider: int, x: wp.vec3, elapsed: float):
+    """Signed distance [m], outward world normal, and velocity [m/s] of a collider shape at ``x``.
+
+    Body shapes move rigidly with the body twist about its center of mass,
+    advanced ``elapsed`` seconds from the body pose.
+    """
+    shape = colliders.shapes[collider]
+    body = colliders.shape_body[shape]
+    pose = colliders.shape_transform[shape]
+    velocity = wp.vec3(0.0)
+    if body >= 0:
+        body_pose = colliders.body_q[body]
+        twist = colliders.body_qd[body]
+        angular = wp.spatial_bottom(twist)
+        com = wp.transform_point(body_pose, colliders.body_com[body])
+        angle = wp.length(angular) * elapsed
+        rotation = wp.quat_identity()
+        if angle > 0.0:
+            rotation = wp.quat_from_axis_angle(wp.normalize(angular), angle)
+        new_com = com + wp.spatial_top(twist) * elapsed
+        body_pose = wp.transform(
+            new_com + wp.quat_rotate(rotation, wp.transform_get_translation(body_pose) - com),
+            rotation * wp.transform_get_rotation(body_pose),
+        )
+        pose = wp.transform_multiply(body_pose, pose)
+        velocity = velocity_at_point(twist, x - new_com)
+    geo_type = colliders.shape_type[shape]
+    radius = colliders.shape_collision_radius[shape]
+    if geo_type != GeoType.PLANE and wp.length(x - wp.transform_get_translation(pose)) > radius:
+        return float(1.0e10), wp.vec3(0.0, 0.0, 1.0), velocity
+    local = wp.transform_point(wp.transform_inverse(pose), x)
+    d, n = _shape_distance(
+        geo_type, colliders.shape_scale[shape], colliders.shape_source_ptr[shape], local, 2.0 * radius
+    )
+    return d, wp.transform_vector(pose, n), velocity
+
+
+@wp.kernel
+def mark_contact_nodes(
+    grid: GridData,
+    colliders: ColliderData,
+    particle_q: wp.array[wp.vec3],
+    particle_radius: wp.array[float],
+    particle_flags: wp.array[wp.int32],
+    elapsed: float,
+    grid_contact: wp.array3d[wp.int32],
+):
+    """Flag the grid nodes that carry particles touching a collider shape."""
+    p = wp.tid()
+    if not _is_simulated(particle_flags[p]):
+        return
+    x = particle_q[p]
+    touching = bool(False)
+    for c in range(colliders.shapes.shape[0]):
+        d, _normal, _velocity = _collider_contact(colliders, c, x, elapsed)
+        if d < _CONTACT_RADIUS_FACTOR * particle_radius[p]:
+            touching = True
+    if not touching:
+        return
+    xi = _grid_coordinates(grid, x)
+    cx, _wx, _dwx, _px = _axis_basis(xi[0], grid.cell_counts[0])
+    cy, _wy, _dwy, _py = _axis_basis(xi[1], grid.cell_counts[1])
+    cz, _wz, _dwz, _pz = _axis_basis(xi[2], grid.cell_counts[2])
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                grid_contact[cx + i, cy + j, cz + k] = 1
+
+
+@wp.kernel
+def collide_grid_with_shapes(
+    grid: GridData,
+    grid_mass: wp.array3d[float],
+    grid_contact: wp.array3d[wp.int32],
+    colliders: ColliderData,
+    elapsed: float,
+    grid_velocity: wp.array3d[wp.vec3],
+):
+    """Stop grid nodes of touching material from moving into collider shapes, with Coulomb friction.
+
+    Only nodes flagged by :func:`mark_contact_nodes` and within
+    ``_CONTACT_SUPPORT`` cells of the shape surface take part. Detecting
+    contact from the particles keeps approaching material from stopping
+    before it reaches the shape; including nodes outside the shape spreads the
+    contact force of resting material over the nodes whose basis functions
+    overlap the surface.
+    """
+    i, j, k = wp.tid()
+    if grid_mass[i, j, k] <= 0.0 or grid_contact[i, j, k] == 0:
+        return
+    x = grid.lower + grid.cell_size * wp.vec3(
+        _node_coordinate(i, grid.cell_counts[0]),
+        _node_coordinate(j, grid.cell_counts[1]),
+        _node_coordinate(k, grid.cell_counts[2]),
+    )
+    v = grid_velocity[i, j, k]
+    for c in range(colliders.shapes.shape[0]):
+        d, normal, shape_velocity = _collider_contact(colliders, c, x, elapsed)
+        if d >= _CONTACT_SUPPORT * grid.cell_size:
+            continue
+        relative = v - shape_velocity
+        vn = wp.dot(relative, normal)
+        if vn < 0.0:
+            vt = relative - vn * normal
+            vt_norm = wp.length(vt)
+            if vt_norm > 0.0:
+                vt = vt * wp.max(0.0, 1.0 + colliders.shape_material_mu[colliders.shapes[c]] * vn / vt_norm)
+            v = shape_velocity + vt
+    grid_velocity[i, j, k] = v
 
 
 @wp.kernel

@@ -17,14 +17,17 @@ import warp as wp
 
 from ...core.types import override
 from ...exceptions import NewtonWarning
-from ...geometry import ParticleFlags
+from ...geometry import GeoType, ParticleFlags, ShapeFlags
 from ...sim import Contacts, Control, Model, ModelBuilder, ModelFlags, State, StateFlags
 from ...utils.deprecation import external_stacklevel
 from ..solver import SolverBase
 from .explicit_mpm_kernels import (
+    ColliderData,
     GridData,
+    collide_grid_with_shapes,
     grid_to_particle,
     initialize_geostatic_stress,
+    mark_contact_nodes,
     normalize_grid_momentum,
     particle_to_grid,
     particle_to_grid_momentum,
@@ -56,6 +59,23 @@ _STATE_ATTRIBUTES = (
 
 _MAX_FRICTION_ANGLE = math.radians(89.0)
 """Largest accepted friction angle [rad]; the Mohr-Coulomb pyramid degenerates at 90 degrees."""
+
+_COLLIDER_TYPES = frozenset(
+    (
+        GeoType.PLANE,
+        GeoType.SPHERE,
+        GeoType.CAPSULE,
+        GeoType.ELLIPSOID,
+        GeoType.CYLINDER,
+        GeoType.BOX,
+        GeoType.MESH,
+        GeoType.CONE,
+        GeoType.CONVEX_MESH,
+    )
+)
+"""Shape types that particles collide with."""
+
+_SHAPE_FLAGS = ModelFlags.SHAPE_PROPERTIES | ModelFlags.SHAPE_TYPE_AND_SOURCE
 
 
 class SolverExplicitMPM(SolverBase):
@@ -112,8 +132,23 @@ class SolverExplicitMPM(SolverBase):
     :attr:`Config.domain_upper`. Its faces are walls with the conditions of
     :class:`BoundaryCondition`, imposed exactly at the faces. Particles cannot
     leave the domain: a particle that would cross a free face stays on it.
-    The solver does not collide particles with the shapes of the model;
-    ``contacts`` and ``control`` are ignored.
+
+    Particles also collide with the shapes of the model that set
+    :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` and belong to the particles'
+    world or the global world: planes, spheres, capsules, ellipsoids,
+    cylinders, boxes, cones, and meshes. Once particles come within 1.5
+    radii of a shape, the grid nodes they touch that lie within one cell of
+    the shape cannot move into it relative to the shape, and their tangential
+    velocity meets Coulomb friction with the shape's
+    :attr:`~newton.Model.shape_material_mu`. Unlike the walls at the domain
+    faces, this grid contact is approximate within about a cell of the
+    shape: particles rest about half a radius off the surface, and the
+    stresses of the adjacent particle layer can deviate strongly from the
+    continuum solution, so model supports that need accurate stresses with
+    domain faces. Shapes of bodies move rigidly with the pose and velocity of
+    ``state_in``, advanced through the substeps of a step; the solver
+    neither moves bodies nor applies forces to them, so the coupling is
+    one-way. ``contacts`` and ``control`` are ignored.
 
     :meth:`step` launches kernels only, without host synchronization or
     allocation, so it can be captured in a CUDA graph for a fixed ``dt``.
@@ -126,7 +161,8 @@ class SolverExplicitMPM(SolverBase):
         change without prior notice. It requires all particles to belong to
         one world (or to the global world), supports neither
         :attr:`~newton.ParticleFlags.KINEMATIC` particles nor coupling with
-        rigid bodies, and allocates a dense grid over the whole domain.
+        rigid bodies beyond one-way collisions, and allocates a dense grid
+        over the whole domain.
 
     References:
         - D. Sulsky, Z. Chen, H. L. Schreyer (1994). A particle method for
@@ -157,8 +193,9 @@ class SolverExplicitMPM(SolverBase):
         ValueError: If the configuration is invalid, the model lacks the
             ``explicit_mpm`` attributes, or a simulated particle has invalid
             mass, radius, material parameters, or position.
-        NotImplementedError: If the model has kinematic particles or
-            particles in more than one world.
+        NotImplementedError: If the model has kinematic particles, particles
+            in more than one world, or particle-colliding shapes of other
+            types, such as heightfields.
 
     Example:
 
@@ -421,9 +458,11 @@ class SolverExplicitMPM(SolverBase):
                 "put the particles of the model in a single world."
             )
 
+        self._particle_world = int(particle_worlds.max())
         self._configure(config)
         self._validate_particles()
         self._critical_time_step = self._compute_critical_time_step()
+        self._collider_shapes = self._find_collider_shapes()
 
         device = model.device
         shape = tuple(int(n) + 2 for n in self._grid.cell_counts)
@@ -433,6 +472,8 @@ class SolverExplicitMPM(SolverBase):
             self._grid_force = wp.zeros(shape, dtype=wp.vec3)
             self._grid_velocity = wp.zeros(shape, dtype=wp.vec3)
             self._grid_velocity_new = wp.zeros(shape, dtype=wp.vec3)
+            # Flags of the nodes that carry particles touching a collider shape.
+            self._grid_contact = wp.zeros(shape, dtype=wp.int32)
             self._particle_q_new = wp.zeros(self._particle_count, dtype=wp.vec3)
 
     def _configure(self, config: Config) -> None:
@@ -510,6 +551,31 @@ class SolverExplicitMPM(SolverBase):
         self._substep_dt = None if config.substep_dt is None else float(config.substep_dt)
         self._local_damping = float(config.local_damping)
         self._mass_scaling = float(config.mass_scaling)
+
+    def _find_collider_shapes(self) -> wp.array[wp.int32] | None:
+        """Return the shapes that particles collide with, or ``None`` if there are none."""
+        model = self.model
+        if not model.shape_count:
+            return None
+        flags = model.shape_flags.numpy()
+        world = model.shape_world.numpy()
+        colliding = ((flags & int(ShapeFlags.COLLIDE_PARTICLES)) != 0) & (
+            (world == -1) | (self._particle_world < 0) | (world == self._particle_world)
+        )
+        shapes = np.flatnonzero(colliding)
+        types = model.shape_type.numpy()[shapes]
+        unsupported = [
+            int(shape) for shape, geo_type in zip(shapes, types, strict=True) if geo_type not in _COLLIDER_TYPES
+        ]
+        if unsupported:
+            raise NotImplementedError(
+                f"SolverExplicitMPM cannot collide particles with shapes {unsupported} of types "
+                f"{sorted({GeoType(int(geo_type)).name for geo_type in model.shape_type.numpy()[unsupported]})}; "
+                "clear their ShapeFlags.COLLIDE_PARTICLES flag."
+            )
+        if shapes.size == 0:
+            return None
+        return wp.array(shapes, dtype=wp.int32, device=model.device)
 
     def _simulated_particles(self) -> np.ndarray:
         return (self.model.particle_flags.numpy() & int(ParticleFlags.ACTIVE)) != 0
@@ -627,7 +693,8 @@ class SolverExplicitMPM(SolverBase):
         Args:
             state_in: Input state. :attr:`State.particle_f <newton.State.particle_f>`,
                 if allocated, adds external forces [N] on the particles during
-                every substep.
+                every substep, and the body poses and velocities move the
+                collider shapes of bodies.
             state_out: Output state, which may be ``state_in``. Its particle
                 arrays and ``explicit_mpm`` state attributes are overwritten.
             control: Ignored.
@@ -654,8 +721,8 @@ class SolverExplicitMPM(SolverBase):
 
         substep_count = self._substep_count(dt)
         substep_dt = dt / substep_count
-        for _ in range(substep_count):
-            self._substep(state_out, attributes_out, state_in.particle_f, substep_dt)
+        for substep in range(substep_count):
+            self._substep(state_in, state_out, attributes_out, substep_dt, substep * substep_dt)
 
     @staticmethod
     def _state_attributes(state: State):
@@ -667,8 +734,36 @@ class SolverExplicitMPM(SolverBase):
             )
         return attributes
 
-    def _substep(self, state: State, attributes, particle_f: wp.array | None, dt: float) -> None:
+    def _colliders(self, state_in: State) -> ColliderData:
         model = self.model
+        colliders = ColliderData()
+        colliders.shapes = self._collider_shapes
+        colliders.shape_body = model.shape_body
+        colliders.shape_transform = model.shape_transform
+        colliders.shape_type = model.shape_type
+        colliders.shape_scale = model.shape_scale
+        colliders.shape_source_ptr = model.shape_source_ptr
+        colliders.shape_collision_radius = model.shape_collision_radius
+        colliders.shape_material_mu = model.shape_material_mu
+        colliders.body_q = state_in.body_q if model.body_count else model.body_q
+        colliders.body_qd = state_in.body_qd if model.body_count else model.body_qd
+        colliders.body_com = model.body_com
+        return colliders
+
+    def _collide_with_shapes(self, colliders: ColliderData, velocity: wp.array3d[wp.vec3], elapsed: float) -> None:
+        """Apply the shape contacts to grid velocities, with body poses advanced by ``elapsed`` [s]."""
+        wp.launch(
+            collide_grid_with_shapes,
+            dim=self._grid_mass.shape,
+            inputs=[self._grid, self._grid_mass, self._grid_contact, colliders, elapsed],
+            outputs=[velocity],
+            device=self.model.device,
+        )
+
+    def _substep(self, state_in: State, state: State, attributes, dt: float, elapsed: float) -> None:
+        """Advance ``state`` by one substep that starts ``elapsed`` seconds into the step from ``state_in``."""
+        model = self.model
+        particle_f = state_in.particle_f
         material = getattr(model, _NAMESPACE)
         device = model.device
         grid = self._grid
@@ -678,6 +773,17 @@ class SolverExplicitMPM(SolverBase):
         self._grid_mass.zero_()
         self._grid_momentum.zero_()
         self._grid_force.zero_()
+        colliders = None
+        if self._collider_shapes is not None:
+            colliders = self._colliders(state_in)
+            self._grid_contact.zero_()
+            wp.launch(
+                mark_contact_nodes,
+                dim=self._particle_count,
+                inputs=[grid, colliders, state.particle_q, model.particle_radius, model.particle_flags, elapsed],
+                outputs=[self._grid_contact],
+                device=device,
+            )
         wp.launch(
             particle_to_grid,
             dim=self._particle_count,
@@ -715,6 +821,8 @@ class SolverExplicitMPM(SolverBase):
             outputs=[self._grid_velocity, self._grid_velocity_new],
             device=device,
         )
+        if colliders is not None:
+            self._collide_with_shapes(colliders, self._grid_velocity_new, elapsed)
         wp.launch(
             grid_to_particle,
             dim=self._particle_count,
@@ -758,6 +866,8 @@ class SolverExplicitMPM(SolverBase):
                 outputs=[strain_velocity],
                 device=device,
             )
+            if colliders is not None:
+                self._collide_with_shapes(colliders, strain_velocity, elapsed)
 
         wp.launch(
             update_particle_stress,
@@ -893,9 +1003,12 @@ class SolverExplicitMPM(SolverBase):
         ``ModelFlags.PARTICLE_PROPERTIES`` revalidates the masses, radii,
         flags, and ``explicit_mpm`` material parameters of the simulated
         particles and recomputes :attr:`critical_time_step`, which sets the
-        number of substeps of later steps. This reads the arrays on the host,
-        so it cannot be captured in a CUDA graph. Gravity and other model
-        arrays are read at every step and need no notification.
+        number of substeps of later steps. ``ModelFlags.SHAPE_PROPERTIES`` and
+        ``ModelFlags.SHAPE_TYPE_AND_SOURCE`` reselect the shapes that particles
+        collide with from the shape flags, worlds, and types. Both read arrays
+        on the host, so they cannot be captured in a CUDA graph. Gravity, shape
+        geometry and friction, and other model arrays are read at every step
+        and need no notification.
 
         Raises:
             ValueError: If the edited particle data is invalid.
@@ -905,7 +1018,9 @@ class SolverExplicitMPM(SolverBase):
             self._raise_if_kinematic_particles()
             self._validate_particles()
             self._critical_time_step = self._compute_critical_time_step()
+        if flags & _SHAPE_FLAGS:
+            self._collider_shapes = self._find_collider_shapes()
 
     @override
     def _non_graphable_model_flags(self) -> int:
-        return int(ModelFlags.PARTICLE_PROPERTIES)
+        return int(ModelFlags.PARTICLE_PROPERTIES | _SHAPE_FLAGS)
