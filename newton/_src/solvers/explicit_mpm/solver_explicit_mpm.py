@@ -551,6 +551,8 @@ class SolverExplicitMPM(SolverBase):
         self._substep_dt = None if config.substep_dt is None else float(config.substep_dt)
         self._local_damping = float(config.local_damping)
         self._mass_scaling = float(config.mass_scaling)
+        # Local damping and FLIP need the nodal forces apart from the momentum.
+        self._forces_in_momentum = self._local_damping == 0.0 and self._flip_fraction == 0.0
 
     def _find_collider_shapes(self) -> wp.array[wp.int32] | None:
         """Return the shapes that particles collide with, or ``None`` if there are none."""
@@ -721,8 +723,9 @@ class SolverExplicitMPM(SolverBase):
 
         substep_count = self._substep_count(dt)
         substep_dt = dt / substep_count
+        colliders = None if self._collider_shapes is None else self._colliders(state_in)
         for substep in range(substep_count):
-            self._substep(state_in, state_out, attributes_out, substep_dt, substep * substep_dt)
+            self._substep(state_in, state_out, attributes_out, colliders, substep_dt, substep * substep_dt)
 
     @staticmethod
     def _state_attributes(state: State):
@@ -760,7 +763,9 @@ class SolverExplicitMPM(SolverBase):
             device=self.model.device,
         )
 
-    def _substep(self, state_in: State, state: State, attributes, dt: float, elapsed: float) -> None:
+    def _substep(
+        self, state_in: State, state: State, attributes, colliders: ColliderData | None, dt: float, elapsed: float
+    ) -> None:
         """Advance ``state`` by one substep that starts ``elapsed`` seconds into the step from ``state_in``."""
         model = self.model
         particle_f = state_in.particle_f
@@ -772,10 +777,9 @@ class SolverExplicitMPM(SolverBase):
 
         self._grid_mass.zero_()
         self._grid_momentum.zero_()
-        self._grid_force.zero_()
-        colliders = None
-        if self._collider_shapes is not None:
-            colliders = self._colliders(state_in)
+        if not self._forces_in_momentum:
+            self._grid_force.zero_()
+        if colliders is not None:
             self._grid_contact.zero_()
             wp.launch(
                 mark_contact_nodes,
@@ -801,6 +805,7 @@ class SolverExplicitMPM(SolverBase):
                 particle_f,
                 model.gravity,
                 self._apic,
+                dt / self._mass_scaling if self._forces_in_momentum else 0.0,
             ],
             outputs=[self._grid_mass, self._grid_momentum, self._grid_force],
             device=device,
@@ -816,6 +821,7 @@ class SolverExplicitMPM(SolverBase):
                 dt,
                 self._local_damping,
                 1.0 / self._mass_scaling,
+                int(self._forces_in_momentum),
                 *boundaries,
             ],
             outputs=[self._grid_velocity, self._grid_velocity_new],

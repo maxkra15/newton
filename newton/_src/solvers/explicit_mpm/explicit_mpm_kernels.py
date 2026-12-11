@@ -162,11 +162,17 @@ def particle_to_grid(
     particle_f: wp.array[wp.vec3],
     gravity: wp.array[wp.vec3],
     apic: int,
+    impulse_dt: float,
     grid_mass: wp.array3d[float],
     grid_momentum: wp.array3d[wp.vec3],
     grid_force: wp.array3d[wp.vec3],
 ):
-    """Scatter particle mass, momentum, and internal and external forces to the grid."""
+    """Scatter particle mass, momentum, and internal and external forces to the grid.
+
+    A positive ``impulse_dt`` adds the force impulse over that time to the
+    momentum instead of scattering the forces, which saves three of seven
+    atomic additions per node when no step needs the forces separately.
+    """
     p = wp.tid()
     if not _is_simulated(particle_flags[p]):
         return
@@ -195,9 +201,14 @@ def particle_to_grid(
                 w = wx[i] * wy[j] * wz[k]
                 grad = wp.vec3(dwx[i] * wy[j] * wz[k], wx[i] * dwy[j] * wz[k], wx[i] * wy[j] * dwz[k])
                 offset = wp.vec3(px[i] - xi[0], py[j] - xi[1], pz[k] - xi[2]) * grid.cell_size
+                momentum = (w * mass) * (velocity + affine * offset)
+                force = w * external + stress_volume * grad
                 wp.atomic_add(grid_mass, cx + i, cy + j, cz + k, w * mass)
-                wp.atomic_add(grid_momentum, cx + i, cy + j, cz + k, (w * mass) * (velocity + affine * offset))
-                wp.atomic_add(grid_force, cx + i, cy + j, cz + k, w * external + stress_volume * grad)
+                if impulse_dt > 0.0:
+                    wp.atomic_add(grid_momentum, cx + i, cy + j, cz + k, momentum + impulse_dt * force)
+                else:
+                    wp.atomic_add(grid_momentum, cx + i, cy + j, cz + k, momentum)
+                    wp.atomic_add(grid_force, cx + i, cy + j, cz + k, force)
 
 
 @wp.func
@@ -248,6 +259,7 @@ def update_grid_velocity(
     dt: float,
     local_damping: float,
     inv_mass_scaling: float,
+    forces_in_momentum: int,
     condition_lower: wp.vec3i,
     condition_upper: wp.vec3i,
     friction_lower: wp.vec3,
@@ -255,7 +267,11 @@ def update_grid_velocity(
     grid_velocity: wp.array3d[wp.vec3],
     grid_velocity_new: wp.array3d[wp.vec3],
 ):
-    """Integrate the nodal momentum with local damping and apply the domain-face conditions."""
+    """Integrate the nodal momentum with local damping and apply the domain-face conditions.
+
+    With ``forces_in_momentum``, the momentum already includes the force
+    impulse and the grid force array is not read.
+    """
     i, j, k = wp.tid()
     mass = grid_mass[i, j, k]
     if mass <= 0.0:
@@ -264,12 +280,14 @@ def update_grid_velocity(
         return
 
     v = grid_momentum[i, j, k] / mass
-    f = grid_force[i, j, k]
-    if local_damping > 0.0:
-        # Cundall's local damping opposes the velocity with a fraction of the unbalanced force.
-        for axis in range(3):
-            f[axis] = f[axis] - local_damping * wp.abs(f[axis]) * wp.sign(v[axis])
-    v_new = v + f * (dt * inv_mass_scaling / mass)
+    v_new = v
+    if forces_in_momentum == 0:
+        f = grid_force[i, j, k]
+        if local_damping > 0.0:
+            # Cundall's local damping opposes the velocity with a fraction of the unbalanced force.
+            for axis in range(3):
+                f[axis] = f[axis] - local_damping * wp.abs(f[axis]) * wp.sign(v[axis])
+        v_new = v + f * (dt * inv_mass_scaling / mass)
     grid_velocity[i, j, k] = v
     grid_velocity_new[i, j, k] = apply_domain_boundaries(
         v_new,
