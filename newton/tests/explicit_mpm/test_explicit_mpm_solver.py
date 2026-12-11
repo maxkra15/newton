@@ -374,6 +374,39 @@ def test_shape_collisions(test, device):
     test.assertGreater((q[ahead, 0] - x0[ahead]).mean(), 0.5 * speed * 10 * frame_dt)
 
 
+def test_friction_wall(test, device):
+    """Slide an elastic block on a Coulomb friction face at the acceleration g (sin(a) - mu cos(a)).
+
+    Gravity tilted by the angle ``a`` loads a block resting on the bottom face;
+    below the friction angle the block sticks, above it the block slides with
+    the Coulomb acceleration.
+    """
+    friction, spacing = 0.3, 0.0125
+    for angle in (math.radians(10.0), math.radians(30.0)):
+        gravity = (_GRAVITY * math.sin(angle), 0.0, -_GRAVITY * math.cos(angle))
+        model = _build_block(device, size=(0.1, 0.05, 0.05), spacing=spacing, gravity=gravity, origin=(0.05, 0.0, 0.0))
+        model.explicit_mpm.material_model.fill_(int(SolverExplicitMPM.MaterialModel.LINEAR_ELASTIC))
+        solver = SolverExplicitMPM(
+            model,
+            SolverExplicitMPM.Config(
+                domain_lower=(0.0, 0.0, 0.0),
+                domain_upper=(1.0, 0.05, 0.2),
+                voxel_size=0.025,
+                boundary_lower=(_BC.FREE, _BC.SLIP, _BC.FRICTION),
+                boundary_upper=(_BC.FREE, _BC.SLIP, _BC.FREE),
+                boundary_friction_lower=(0.0, 0.0, friction),
+            ),
+        )
+        state = model.state()
+        velocities = []
+        for _ in range(20):
+            solver.step(state, state, None, None, 0.01)
+            velocities.append(float(state.particle_qd.numpy()[:, 0].mean()))
+        acceleration = np.polyfit(0.01 * np.arange(5, 20), velocities[5:], 1)[0]
+        expected = max(0.0, _GRAVITY * (math.sin(angle) - friction * math.cos(angle)))
+        test.assertAlmostEqual(acceleration, expected, delta=0.01)
+
+
 def test_invalid_configuration(test, device):
     """Reject domains, settings, and materials that the solver cannot simulate."""
     model = _build_block(device, size=(0.2, 0.2, 0.2), spacing=0.05)
@@ -422,6 +455,7 @@ add_function_test(TestExplicitMPMQuasiStatic, "test_invalid_configuration", test
 for name, func in (
     ("test_affine_velocity_transfer", test_affine_velocity_transfer),
     ("test_column_collapse", test_column_collapse),
+    ("test_friction_wall", test_friction_wall),
     ("test_shape_collisions", test_shape_collisions),
 ):
     add_function_test(TestExplicitMPMDynamic, name, func, devices=devices)

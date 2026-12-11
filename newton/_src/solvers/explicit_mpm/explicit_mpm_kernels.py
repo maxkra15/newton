@@ -342,11 +342,12 @@ class ColliderData:
 
 
 @wp.func
-def _collider_contact(colliders: ColliderData, collider: int, x: wp.vec3, elapsed: float):
+def _collider_contact(colliders: ColliderData, collider: int, x: wp.vec3, elapsed: float, margin: float):
     """Signed distance [m], outward world normal, and velocity [m/s] of a collider shape at ``x``.
 
     Body shapes move rigidly with the body twist about its center of mass,
-    advanced ``elapsed`` seconds from the body pose.
+    advanced ``elapsed`` seconds from the body pose. Points farther than
+    ``margin`` outside the shape's bounding sphere report a large distance.
     """
     shape = colliders.shapes[collider]
     body = colliders.shape_body[shape]
@@ -370,11 +371,11 @@ def _collider_contact(colliders: ColliderData, collider: int, x: wp.vec3, elapse
         velocity = velocity_at_point(twist, x - new_com)
     geo_type = colliders.shape_type[shape]
     radius = colliders.shape_collision_radius[shape]
-    if geo_type != GeoType.PLANE and wp.length(x - wp.transform_get_translation(pose)) > radius:
+    if geo_type != GeoType.PLANE and wp.length(x - wp.transform_get_translation(pose)) > radius + margin:
         return float(1.0e10), wp.vec3(0.0, 0.0, 1.0), velocity
     local = wp.transform_point(wp.transform_inverse(pose), x)
     d, n = _shape_distance(
-        geo_type, colliders.shape_scale[shape], colliders.shape_source_ptr[shape], local, 2.0 * radius
+        geo_type, colliders.shape_scale[shape], colliders.shape_source_ptr[shape], local, 2.0 * radius + margin
     )
     return d, wp.transform_vector(pose, n), velocity
 
@@ -394,10 +395,11 @@ def mark_contact_nodes(
     if not _is_simulated(particle_flags[p]):
         return
     x = particle_q[p]
+    reach = _CONTACT_RADIUS_FACTOR * particle_radius[p]
     touching = bool(False)
     for c in range(colliders.shapes.shape[0]):
-        d, _normal, _velocity = _collider_contact(colliders, c, x, elapsed)
-        if d < _CONTACT_RADIUS_FACTOR * particle_radius[p]:
+        d, _normal, _velocity = _collider_contact(colliders, c, x, elapsed, reach)
+        if d < reach:
             touching = True
     if not touching:
         return
@@ -438,9 +440,10 @@ def collide_grid_with_shapes(
         _node_coordinate(k, grid.cell_counts[2]),
     )
     v = grid_velocity[i, j, k]
+    band = _CONTACT_SUPPORT * grid.cell_size
     for c in range(colliders.shapes.shape[0]):
-        d, normal, shape_velocity = _collider_contact(colliders, c, x, elapsed)
-        if d >= _CONTACT_SUPPORT * grid.cell_size:
+        d, normal, shape_velocity = _collider_contact(colliders, c, x, elapsed, band)
+        if d >= band:
             continue
         relative = v - shape_velocity
         vn = wp.dot(relative, normal)

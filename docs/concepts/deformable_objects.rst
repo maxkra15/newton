@@ -364,7 +364,8 @@ kernel covers every world.
   :class:`~newton.solvers.SolverFeatherstone`. :class:`~newton.solvers.SolverStyle3D`,
   :class:`~newton.solvers.SolverImplicitMPM`, and :class:`~newton.solvers.SolverMuJoCo`
   raise ``NotImplementedError`` if a particle is kinematic at construction; they ignore
-  the flag if it is set later. :class:`~newton.solvers.SolverSteel` and
+  the flag if it is set later. :class:`~newton.solvers.SolverExplicitMPM` also raises
+  when notified of ``ModelFlags.PARTICLE_PROPERTIES``. :class:`~newton.solvers.SolverSteel` and
   :class:`~newton.solvers.SolverKamino` do not simulate particles and reject models
   that have any.
   :class:`~newton.solvers.SolverCoupled` entries copy particle flags at construction,
