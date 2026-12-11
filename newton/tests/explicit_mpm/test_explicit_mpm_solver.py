@@ -46,7 +46,7 @@ def _build_block(device, *, size, spacing, gravity=(0.0, 0.0, -_GRAVITY), densit
     return model
 
 
-def _column_solver(model, *, height, voxel_size=0.1):
+def _column_solver(model, *, height, voxel_size=0.1, mass_scaling=1.0):
     """Solver for a column of two by two cells with roller walls, a fixed base, and a free top."""
     return SolverExplicitMPM(
         model,
@@ -57,6 +57,7 @@ def _column_solver(model, *, height, voxel_size=0.1):
             boundary_lower=(_BC.SLIP, _BC.SLIP, _BC.FIXED),
             boundary_upper=(_BC.SLIP, _BC.SLIP, _BC.FREE),
             local_damping=0.7,
+            mass_scaling=mass_scaling,
         ),
     )
 
@@ -80,32 +81,40 @@ def test_oedometer(test, device):
     ``nu / (1 - nu) sigma_v``. Particle stresses oscillate about the mean
     below the loaded particle layer, decaying with depth, so stress and
     strain are compared in the lower half of the column; the strain comes from
-    the particle displacements.
+    the particle displacements. Mass scaling by four doubles the critical
+    time step and reaches the same equilibrium.
     """
     voxel_size, spacing, height, pressure = 0.1, 0.05, 0.6, 1.0e5
-    model = _build_block(device, size=(0.2, 0.2, height), spacing=spacing, gravity=(0.0, 0.0, 0.0))
-    model.explicit_mpm.material_model.fill_(int(SolverExplicitMPM.MaterialModel.LINEAR_ELASTIC))
-    solver = _column_solver(model, height=height, voxel_size=voxel_size)
-    state = model.state()
-    z0 = state.particle_q.numpy()[:, 2].copy()
-    force = np.zeros((model.particle_count, 3), dtype=np.float32)
-    force[z0 > height - spacing, 2] = -pressure * spacing * spacing
-    state.particle_f.assign(force)
+    critical_time_steps = []
+    for mass_scaling in (1.0, 4.0):
+        model = _build_block(device, size=(0.2, 0.2, height), spacing=spacing, gravity=(0.0, 0.0, 0.0))
+        model.explicit_mpm.material_model.fill_(int(SolverExplicitMPM.MaterialModel.LINEAR_ELASTIC))
+        solver = _column_solver(model, height=height, voxel_size=voxel_size, mass_scaling=mass_scaling)
+        state = model.state()
+        z0 = state.particle_q.numpy()[:, 2].copy()
+        force = np.zeros((model.particle_count, 3), dtype=np.float32)
+        force[z0 > height - spacing, 2] = -pressure * spacing * spacing
+        state.particle_f.assign(force)
+        critical_time_steps.append(solver.critical_time_step)
 
-    _simulate(solver, state, duration=0.3, frame_count=30)
+        _simulate(solver, state, duration=0.4, frame_count=40)
 
-    test.assertLess(_kinetic_energy(model, state), 1.0e-9)
-    stress = state.explicit_mpm.particle_stress.numpy()
-    lower = z0 < 0.5 * height
-    vertical = stress[lower, 2, 2]
-    test.assertAlmostEqual(vertical.mean() / -pressure, 1.0, delta=0.005)
-    np.testing.assert_allclose(vertical, -pressure, rtol=0.03)
-    dz = state.particle_q.numpy()[:, 2] - z0
-    z_lo, z_hi = z0[lower].min(), z0[lower].max()
-    strain = (dz[np.isclose(z0, z_hi)].mean() - dz[np.isclose(z0, z_lo)].mean()) / (z_hi - z_lo)
-    test.assertAlmostEqual(_CONSTRAINED_MODULUS * strain / vertical.mean(), 1.0, delta=0.01)
-    np.testing.assert_allclose(stress[:, 0, 0] / stress[:, 2, 2], _POISSON_RATIO / (1.0 - _POISSON_RATIO), rtol=1.0e-3)
-    np.testing.assert_allclose(stress[:, 0, 0], stress[:, 1, 1], rtol=1.0e-4)
+        message = f"mass scaling {mass_scaling}"
+        test.assertLess(_kinetic_energy(model, state), 1.0e-9, msg=message)
+        stress = state.explicit_mpm.particle_stress.numpy()
+        lower = z0 < 0.5 * height
+        vertical = stress[lower, 2, 2]
+        test.assertAlmostEqual(vertical.mean() / -pressure, 1.0, delta=0.005, msg=message)
+        np.testing.assert_allclose(vertical, -pressure, rtol=0.03, err_msg=message)
+        dz = state.particle_q.numpy()[:, 2] - z0
+        z_lo, z_hi = z0[lower].min(), z0[lower].max()
+        strain = (dz[np.isclose(z0, z_hi)].mean() - dz[np.isclose(z0, z_lo)].mean()) / (z_hi - z_lo)
+        test.assertAlmostEqual(_CONSTRAINED_MODULUS * strain / vertical.mean(), 1.0, delta=0.01, msg=message)
+        np.testing.assert_allclose(
+            stress[:, 0, 0] / stress[:, 2, 2], _POISSON_RATIO / (1.0 - _POISSON_RATIO), rtol=1.0e-3, err_msg=message
+        )
+        np.testing.assert_allclose(stress[:, 0, 0], stress[:, 1, 1], rtol=1.0e-4, err_msg=message)
+    test.assertAlmostEqual(critical_time_steps[1] / critical_time_steps[0], 2.0, delta=1.0e-9)
 
 
 def test_geostatic_gravity_loading(test, device):
@@ -272,59 +281,72 @@ def test_column_collapse(test, device):
 
 
 def test_shape_collisions(test, device):
-    """Rest soil on a static ground plane and push it with a moving kinematic box.
+    """Rest soil on static shapes and push it with a moving kinematic box.
 
     A column between roller walls settles on a ground plane inside the
     domain, whose bottom face is free, with the geostatic vertical stress at
-    its base and without sinking into the plane by more than half a cell. A
-    kinematic box driven into a cohesive block through its body pose and
-    velocity displaces the soil ahead of it, and no particle stays deep inside
-    the box.
+    its base and without sinking into the plane by more than half a cell. It
+    rests the same way on a box mesh whose origin lies far outside its
+    bounds, beyond the radius of its bounding sphere. A kinematic box driven into a cohesive
+    block through its body pose and velocity displaces the soil ahead of it,
+    and no particle stays deep inside the box.
     """
     voxel_size, spacing, depth = 0.025, 0.0125, 0.05
     plane_height, block = 0.1, (0.1, depth, 0.1)
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
-    SolverExplicitMPM.register_custom_attributes(builder)
-    builder.add_ground_plane(height=plane_height)
-    builder.add_particle_grid(
-        pos=wp.vec3(0.5 * spacing, 0.5 * spacing, plane_height + 0.5 * spacing),
-        rot=wp.quat_identity(),
-        vel=wp.vec3(0.0),
-        dim_x=round(block[0] / spacing),
-        dim_y=round(block[1] / spacing),
-        dim_z=round(block[2] / spacing),
-        cell_x=spacing,
-        cell_y=spacing,
-        cell_z=spacing,
-        mass=_DENSITY * spacing**3,
-        jitter=0.0,
-        radius_mean=0.5 * spacing,
-    )
-    model = builder.finalize(device=device)
-    solver = SolverExplicitMPM(
-        model,
-        SolverExplicitMPM.Config(
-            domain_lower=(0.0, 0.0, 0.0),
-            domain_upper=(block[0], depth, 0.3),
-            voxel_size=voxel_size,
-            boundary_lower=(_BC.SLIP, _BC.SLIP, _BC.FREE),
-            boundary_upper=(_BC.SLIP, _BC.SLIP, _BC.FREE),
-            local_damping=0.7,
-        ),
-    )
-    state = model.state()
-    solver.initialize_geostatic_stress(state, plane_height + block[2])
-    _simulate(solver, state, duration=0.2, frame_count=10)
-    q = state.particle_q.numpy()
-    test.assertGreater(q[:, 2].min(), plane_height - 0.5 * voxel_size)
-    test.assertLess(_kinetic_energy(model, state), 1.0e-6)
-    base = q[:, 2] < plane_height + spacing
-    test.assertAlmostEqual(
-        state.explicit_mpm.particle_stress.numpy()[base, 2, 2].mean()
-        / (-_DENSITY * _GRAVITY * (block[2] - 0.5 * spacing)),
-        1.0,
-        delta=0.05,
-    )
+    for support in ("plane", "mesh"):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+        SolverExplicitMPM.register_custom_attributes(builder)
+        if support == "plane":
+            builder.add_ground_plane(height=plane_height)
+        else:
+            # A slab wider than the domain, with its mesh origin 0.4 m away from its bounds.
+            slab = newton.Mesh.create_box(0.15, 0.075, 0.5 * plane_height, compute_inertia=False)
+            vertices = np.asarray(slab.vertices) + np.array((0.45, 0.5 * depth, 0.5 * plane_height))
+            builder.add_shape_mesh(
+                -1,
+                xform=wp.transform((-0.4, 0.0, 0.0), wp.quat_identity()),
+                mesh=newton.Mesh(vertices, slab.indices, compute_inertia=False),
+            )
+        builder.add_particle_grid(
+            pos=wp.vec3(0.5 * spacing, 0.5 * spacing, plane_height + 0.5 * spacing),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=round(block[0] / spacing),
+            dim_y=round(block[1] / spacing),
+            dim_z=round(block[2] / spacing),
+            cell_x=spacing,
+            cell_y=spacing,
+            cell_z=spacing,
+            mass=_DENSITY * spacing**3,
+            jitter=0.0,
+            radius_mean=0.5 * spacing,
+        )
+        model = builder.finalize(device=device)
+        solver = SolverExplicitMPM(
+            model,
+            SolverExplicitMPM.Config(
+                domain_lower=(0.0, 0.0, 0.0),
+                domain_upper=(block[0], depth, 0.3),
+                voxel_size=voxel_size,
+                boundary_lower=(_BC.SLIP, _BC.SLIP, _BC.FREE),
+                boundary_upper=(_BC.SLIP, _BC.SLIP, _BC.FREE),
+                local_damping=0.7,
+            ),
+        )
+        state = model.state()
+        solver.initialize_geostatic_stress(state, plane_height + block[2])
+        _simulate(solver, state, duration=0.2, frame_count=10)
+        q = state.particle_q.numpy()
+        test.assertGreater(q[:, 2].min(), plane_height - 0.5 * voxel_size, msg=support)
+        test.assertLess(_kinetic_energy(model, state), 1.0e-6, msg=support)
+        base = q[:, 2] < plane_height + spacing
+        test.assertAlmostEqual(
+            state.explicit_mpm.particle_stress.numpy()[base, 2, 2].mean()
+            / (-_DENSITY * _GRAVITY * (block[2] - 0.5 * spacing)),
+            1.0,
+            delta=0.05,
+            msg=support,
+        )
 
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
     SolverExplicitMPM.register_custom_attributes(builder)
@@ -377,13 +399,21 @@ def test_shape_collisions(test, device):
 def test_friction_wall(test, device):
     """Slide an elastic block on a Coulomb friction face at the acceleration g (sin(a) - mu cos(a)).
 
-    Gravity tilted by the angle ``a`` loads a block resting on the bottom face;
-    below the friction angle the block sticks, above it the block slides with
-    the Coulomb acceleration.
+    Gravity tilted by the angle ``a`` loads a block resting on the bottom face.
+    Below the friction angle (16.7 degrees) the block sticks, also with local
+    damping, which must not let it creep; above it, the block slides with the
+    Coulomb acceleration, also with PIC transfers blended with FLIP, whose
+    undamped velocity noise needs a looser tolerance.
     """
     friction, spacing = 0.3, 0.0125
-    for angle in (math.radians(10.0), math.radians(30.0)):
-        gravity = (_GRAVITY * math.sin(angle), 0.0, -_GRAVITY * math.cos(angle))
+    for angle, transfer_scheme, flip_fraction, local_damping, tolerance in (
+        (10.0, "apic", 0.0, 0.0, 0.01),
+        (14.0, "apic", 0.0, 0.7, 0.01),
+        (30.0, "apic", 0.0, 0.0, 0.01),
+        (30.0, "pic", 0.99, 0.0, 0.05),
+    ):
+        tilt = math.radians(angle)
+        gravity = (_GRAVITY * math.sin(tilt), 0.0, -_GRAVITY * math.cos(tilt))
         model = _build_block(device, size=(0.1, 0.05, 0.05), spacing=spacing, gravity=gravity, origin=(0.05, 0.0, 0.0))
         model.explicit_mpm.material_model.fill_(int(SolverExplicitMPM.MaterialModel.LINEAR_ELASTIC))
         solver = SolverExplicitMPM(
@@ -395,6 +425,9 @@ def test_friction_wall(test, device):
                 boundary_lower=(_BC.FREE, _BC.SLIP, _BC.FRICTION),
                 boundary_upper=(_BC.FREE, _BC.SLIP, _BC.FREE),
                 boundary_friction_lower=(0.0, 0.0, friction),
+                transfer_scheme=transfer_scheme,
+                flip_fraction=flip_fraction,
+                local_damping=local_damping,
             ),
         )
         state = model.state()
@@ -403,8 +436,76 @@ def test_friction_wall(test, device):
             solver.step(state, state, None, None, 0.01)
             velocities.append(float(state.particle_qd.numpy()[:, 0].mean()))
         acceleration = np.polyfit(0.01 * np.arange(5, 20), velocities[5:], 1)[0]
-        expected = max(0.0, _GRAVITY * (math.sin(angle) - friction * math.cos(angle)))
-        test.assertAlmostEqual(acceleration, expected, delta=0.01)
+        expected = max(0.0, _GRAVITY * (math.sin(tilt) - friction * math.cos(tilt)))
+        message = f"{angle} deg, {transfer_scheme}, flip {flip_fraction}, damping {local_damping}"
+        test.assertAlmostEqual(acceleration, expected, delta=tolerance, msg=message)
+        if expected == 0.0:
+            test.assertLess(abs(velocities[-1]), 1.0e-5, msg=message)
+
+
+def test_critical_time_step(test, device):
+    """Stay stable at a Courant number of one with all domain faces free, the least stable grid.
+
+    The interpolatory boundary nodes of free faces carry a third of the
+    interior mass; :attr:`SolverExplicitMPM.critical_time_step` must cover
+    them for both update schemes, so random velocities must not grow.
+    """
+    voxel_size, spacing = 0.1, 0.05
+    rng = np.random.default_rng(3)
+    for update_scheme in ("usl", "musl"):
+        model = _build_block(device, size=(0.4, 0.4, 0.4), spacing=spacing, gravity=(0.0, 0.0, 0.0))
+        model.explicit_mpm.material_model.fill_(int(SolverExplicitMPM.MaterialModel.LINEAR_ELASTIC))
+        solver = SolverExplicitMPM(
+            model,
+            SolverExplicitMPM.Config(
+                domain_lower=(0.0, 0.0, 0.0),
+                domain_upper=(0.4, 0.4, 0.4),
+                voxel_size=voxel_size,
+                boundary_lower=(_BC.FREE,) * 3,
+                boundary_upper=(_BC.FREE,) * 3,
+                courant_number=1.0,
+                update_scheme=update_scheme,
+            ),
+        )
+        state = model.state()
+        state.particle_qd.assign((1.0e-4 * rng.normal(size=(model.particle_count, 3))).astype(np.float32))
+        initial = _kinetic_energy(model, state)
+        solver.step(state, state, None, None, 400 * solver.critical_time_step)
+        test.assertLess(_kinetic_energy(model, state), initial, msg=update_scheme)
+
+
+def test_free_face(test, device):
+    """Stop material that reaches a free face without corrupting its stress or volume.
+
+    A cohesionless block thrown at a free face stops on it; the particles that
+    reach the face lose their outward velocity, which keeps the stresses small
+    and the particle volumes close to their initial values.
+    """
+    voxel_size, spacing = 0.025, 0.0125
+    model = _build_block(
+        device, size=(0.1, 0.05, 0.05), spacing=spacing, gravity=(0.0, 0.0, 0.0), origin=(0.1, 0.0, 0.0)
+    )
+    state = model.state()
+    state.particle_qd.fill_(wp.vec3(1.0, 0.0, 0.0))
+    solver = SolverExplicitMPM(
+        model,
+        SolverExplicitMPM.Config(
+            domain_lower=(0.0, 0.0, 0.0),
+            domain_upper=(0.3, 0.05, 0.05),
+            voxel_size=voxel_size,
+            boundary_lower=(_BC.FREE, _BC.SLIP, _BC.SLIP),
+            boundary_upper=(_BC.FREE, _BC.SLIP, _BC.SLIP),
+        ),
+    )
+    _simulate(solver, state, duration=0.2, frame_count=4)
+    q = state.particle_q.numpy()
+    test.assertTrue(np.all(np.isfinite(q)))
+    test.assertGreater(np.count_nonzero(np.isclose(q[:, 0], 0.3)), 0)
+    test.assertLess(state.particle_qd.numpy()[:, 0].max(), 0.1)
+    test.assertLess(np.abs(state.explicit_mpm.particle_stress.numpy()).max(), 1.0e3)
+    volume_ratio = state.explicit_mpm.particle_volume_ratio.numpy()
+    test.assertLess(volume_ratio.max(), 1.5)
+    test.assertGreater(volume_ratio.min(), 0.5)
 
 
 def test_invalid_configuration(test, device):
@@ -455,6 +556,8 @@ add_function_test(TestExplicitMPMQuasiStatic, "test_invalid_configuration", test
 for name, func in (
     ("test_affine_velocity_transfer", test_affine_velocity_transfer),
     ("test_column_collapse", test_column_collapse),
+    ("test_critical_time_step", test_critical_time_step),
+    ("test_free_face", test_free_face),
     ("test_friction_wall", test_friction_wall),
     ("test_shape_collisions", test_shape_collisions),
 ):

@@ -57,8 +57,16 @@ _STATE_ATTRIBUTES = (
     ("particle_volume_ratio", wp.float32),
 )
 
-_MAX_FRICTION_ANGLE = math.radians(89.0)
-"""Largest accepted friction angle [rad]; the Mohr-Coulomb pyramid degenerates at 90 degrees."""
+_GRID_STABILITY_FACTOR = 0.7
+"""Stable time step of the quadratic B-spline grid relative to the Courant time step ``voxel_size / c_p``."""
+
+_MAX_FRICTION_ANGLE = math.radians(70.0)
+"""Largest accepted friction angle [rad].
+
+The float32 return mapping loses accuracy as ``(1 + sin(phi)) / (1 - sin(phi))``
+grows; at 75 degrees and above it fails the Kuhn-Tucker conditions for some
+trial stresses.
+"""
 
 _COLLIDER_TYPES = frozenset(
     (
@@ -87,10 +95,11 @@ class SolverExplicitMPM(SolverBase):
     following the material point method of Sulsky, Chen & Schreyer (1994) with
     smooth B-spline shape functions as in Steffen, Kirby & Berzins (2008),
     which avoid cell-crossing noise. Each call to :meth:`step` performs as
-    many substeps as needed to keep each substep below the Courant limit
-    ``Config.courant_number * voxel_size / c_p``, where ``c_p`` is the largest
-    P-wave speed ``sqrt(M / rho)`` of the particles, from their constrained
-    modulus ``M = E (1 - nu) / ((1 + nu) (1 - 2 nu))`` and density, unless
+    many substeps as needed to keep each substep below
+    ``Config.courant_number`` times :attr:`critical_time_step`, which is
+    ``0.7 * voxel_size / c_p`` for the largest P-wave speed ``c_p = sqrt(M / rho)``
+    of the particles, from their constrained modulus
+    ``M = E (1 - nu) / ((1 + nu) (1 - 2 nu))`` and density, unless
     :attr:`Config.substep_dt` fixes the substep.
 
     Each substep:
@@ -131,7 +140,8 @@ class SolverExplicitMPM(SolverBase):
     The grid is a box between :attr:`Config.domain_lower` and
     :attr:`Config.domain_upper`. Its faces are walls with the conditions of
     :class:`BoundaryCondition`, imposed exactly at the faces. Particles cannot
-    leave the domain: a particle that would cross a free face stays on it.
+    leave the domain: a particle that would cross a free face stops on it
+    (see :attr:`BoundaryCondition.FREE`).
 
     Particles also collide with the shapes of the model that set
     :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` and belong to the particles'
@@ -231,7 +241,13 @@ class SolverExplicitMPM(SolverBase):
         """
 
         FREE = 0
-        """No condition. The face still bounds the particle positions."""
+        """No condition on the grid. Keep the material away from free faces.
+
+        The grid ends at the face, so material cannot flow out: particles that
+        reach the face stop on it and lose their outward velocity, and the
+        material next to the face is no longer represented accurately. Use a
+        :attr:`FRICTION` face with a zero coefficient where material may arrive.
+        """
 
         FIXED = 1
         """No-slip wall: zero velocity."""
@@ -328,11 +344,12 @@ class SolverExplicitMPM(SolverBase):
         """Stress update: ``"usl"`` takes the velocity gradient of the integrated grid velocities,
         ``"musl"`` of the grid velocities remapped from the updated particle momentum."""
 
-        courant_number: float = 0.5
-        """Ratio of the substep to the critical time step ``voxel_size / c_p``, in ``(0, 1]``.
+        courant_number: float = 0.7
+        """Ratio of the substep to :attr:`SolverExplicitMPM.critical_time_step`, in ``(0, 1]``.
 
-        The particle velocities are not part of the critical time step; leave
-        room for them, and for stiffening under compaction, in this number.
+        The critical time step uses the reference density and ignores the
+        particle velocities; leave room in this number for both the velocities
+        and the faster waves in dilated material, whose density is lower.
         """
 
         substep_dt: float | None = None
@@ -350,6 +367,9 @@ class SolverExplicitMPM(SolverBase):
         fraction of its magnitude against the nodal velocity. It damps
         the motion toward a static equilibrium without changing it; values of
         about 0.7 suit quasi-static problems, zero leaves dynamics undamped.
+        Components normal to slip and fixed faces, and nodes on friction faces
+        or in contact with shapes are not damped, since damping their forces
+        would change the Coulomb friction limits.
         """
 
         mass_scaling: float = 1.0
@@ -375,7 +395,7 @@ class SolverExplicitMPM(SolverBase):
             - ``explicit_mpm:young_modulus``: Young's modulus [Pa], default 1e7.
             - ``explicit_mpm:poisson_ratio``: Poisson ratio, in ``(-1, 0.5)``, default 0.3.
             - ``explicit_mpm:friction_angle``: Mohr-Coulomb friction angle
-              [rad], below 89 degrees, default 30 degrees.
+              [rad], at most 70 degrees, default 30 degrees.
             - ``explicit_mpm:dilatancy_angle``: Dilatancy angle [rad], between
               zero and the friction angle, default 0.
             - ``explicit_mpm:cohesion``: Cohesion [Pa], default 0.
@@ -618,7 +638,7 @@ class SolverExplicitMPM(SolverBase):
                 "explicit_mpm:friction_angle",
                 friction,
                 (friction >= 0.0) & (friction <= _MAX_FRICTION_ANGLE),
-                "between 0 and 89 degrees",
+                "between 0 and 70 degrees",
             ),
             (
                 "explicit_mpm:dilatancy_angle",
@@ -648,7 +668,7 @@ class SolverExplicitMPM(SolverBase):
             )
 
     def _compute_critical_time_step(self) -> float:
-        """Return the Courant time step ``voxel_size / c_p`` of the stiffest simulated particle [s]."""
+        """Return the stable time step ``0.7 * voxel_size / c_p`` of the stiffest simulated particle [s]."""
         model = self.model
         simulated = self._simulated_particles()
         if not np.any(simulated):
@@ -661,16 +681,21 @@ class SolverExplicitMPM(SolverBase):
         constrained_modulus = young * (1.0 - poisson) / ((1.0 + poisson) * (1.0 - 2.0 * poisson))
         density = mass / (2.0 * radius) ** 3
         wave_speed = np.sqrt(constrained_modulus / (density * self._mass_scaling))
-        return float(self._grid.cell_size / np.max(wave_speed))
+        return float(_GRID_STABILITY_FACTOR * self._grid.cell_size / np.max(wave_speed))
 
     @property
     def critical_time_step(self) -> float:
-        """Courant time step ``voxel_size / c_p`` of the stiffest particle [s], including mass scaling.
+        """Stable time step ``0.7 * voxel_size / c_p`` of the stiffest particle [s], including mass scaling.
 
         ``c_p = sqrt(M / (mass_scaling * rho))`` is the P-wave speed of a
         particle's constrained modulus ``M`` and reference density ``rho``.
-        Substeps are :attr:`Config.courant_number` times this value unless
-        :attr:`Config.substep_dt` is set. Updated by :meth:`notify_model_changed`.
+        The factor 0.7 on the Courant time step ``voxel_size / c_p`` covers the
+        grid nodes on the domain faces, which carry about a third of the mass
+        of interior nodes: with material on free faces, explicit integration
+        becomes unstable above about 0.72 times the Courant time step with
+        the USL update. Substeps are :attr:`Config.courant_number` times this
+        value unless :attr:`Config.substep_dt` is set. Updated by
+        :meth:`notify_model_changed`.
         """
         return self._critical_time_step
 
@@ -700,7 +725,7 @@ class SolverExplicitMPM(SolverBase):
             state_out: Output state, which may be ``state_in``. Its particle
                 arrays and ``explicit_mpm`` state attributes are overwritten.
             control: Ignored.
-            contacts: Ignored; the solver does not collide particles with shapes.
+            contacts: Ignored; the solver detects its shape contacts on its grid.
             dt: Time step [s], positive.
             observables: Optional solver observable arrays allocated by
                 :meth:`~newton.solvers.SolverBase.observables`. This solver
@@ -746,6 +771,7 @@ class SolverExplicitMPM(SolverBase):
         colliders.shape_type = model.shape_type
         colliders.shape_scale = model.shape_scale
         colliders.shape_source_ptr = model.shape_source_ptr
+        colliders.shape_mesh_properties = model._shape_mesh_properties
         colliders.shape_collision_radius = model.shape_collision_radius
         colliders.shape_material_mu = model.shape_material_mu
         colliders.body_q = state_in.body_q if model.body_count else model.body_q
@@ -753,12 +779,14 @@ class SolverExplicitMPM(SolverBase):
         colliders.body_com = model.body_com
         return colliders
 
-    def _collide_with_shapes(self, colliders: ColliderData, velocity: wp.array3d[wp.vec3], elapsed: float) -> None:
+    def _collide_with_shapes(
+        self, colliders: ColliderData, velocity: wp.array3d[wp.vec3], elapsed: float, friction_scale: float
+    ) -> None:
         """Apply the shape contacts to grid velocities, with body poses advanced by ``elapsed`` [s]."""
         wp.launch(
             collide_grid_with_shapes,
             dim=self._grid_mass.shape,
-            inputs=[self._grid, self._grid_mass, self._grid_contact, colliders, elapsed],
+            inputs=[self._grid, self._grid_mass, self._grid_contact, colliders, elapsed, friction_scale],
             outputs=[velocity],
             device=self.model.device,
         )
@@ -818,6 +846,7 @@ class SolverExplicitMPM(SolverBase):
                 self._grid_mass,
                 self._grid_momentum,
                 self._grid_force,
+                self._grid_contact,
                 dt,
                 self._local_damping,
                 1.0 / self._mass_scaling,
@@ -828,7 +857,7 @@ class SolverExplicitMPM(SolverBase):
             device=device,
         )
         if colliders is not None:
-            self._collide_with_shapes(colliders, self._grid_velocity_new, elapsed)
+            self._collide_with_shapes(colliders, self._grid_velocity_new, elapsed, 1.0)
         wp.launch(
             grid_to_particle,
             dim=self._particle_count,
@@ -873,7 +902,8 @@ class SolverExplicitMPM(SolverBase):
                 device=device,
             )
             if colliders is not None:
-                self._collide_with_shapes(colliders, strain_velocity, elapsed)
+                # Friction already acted on the momentum update that the particles carry.
+                self._collide_with_shapes(colliders, strain_velocity, elapsed, 0.0)
 
         wp.launch(
             update_particle_stress,
@@ -894,6 +924,8 @@ class SolverExplicitMPM(SolverBase):
             ],
             outputs=[
                 state.particle_q,
+                state.particle_qd,
+                attributes.particle_qd_grad,
                 attributes.particle_stress,
                 attributes.particle_plastic_strain,
                 attributes.particle_volume_ratio,
@@ -934,9 +966,12 @@ class SolverExplicitMPM(SolverBase):
                 each particle's current density, its mass over its current volume.
 
         Raises:
-            ValueError: If ``k0`` or ``density`` is negative or not finite,
-                or the state lacks the ``explicit_mpm`` attributes.
+            ValueError: If ``surface_height`` is not finite, ``k0`` or
+                ``density`` is negative or not finite, or the state lacks the
+                ``explicit_mpm`` attributes.
         """
+        if not math.isfinite(surface_height):
+            raise ValueError(f"surface_height must be finite, got {surface_height}.")
         for name, value in (("k0", k0), ("density", density)):
             if value is not None and not (math.isfinite(value) and value >= 0.0):
                 raise ValueError(f"{name} must be nonnegative and finite, got {value}.")

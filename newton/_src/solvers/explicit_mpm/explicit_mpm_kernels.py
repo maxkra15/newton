@@ -34,6 +34,8 @@ import warp as wp
 
 from ...geometry import GeoType, ParticleFlags
 from ...geometry.kernels import (
+    mesh_query_point_sign,
+    resolve_mesh_sign_method,
     sdf_box,
     sdf_box_grad,
     sdf_capsule,
@@ -212,20 +214,19 @@ def particle_to_grid(
 
 
 @wp.func
-def _apply_wall(v: wp.vec3, normal: wp.vec3, condition: int, friction: float):
-    """Apply a domain-face condition to a node velocity; ``normal`` points into the domain."""
-    if condition == BOUNDARY_FIXED:
-        return wp.vec3(0.0)
-    vn = wp.dot(v, normal)
-    if condition == BOUNDARY_SLIP:
-        return v - vn * normal
-    if condition == BOUNDARY_FRICTION and vn < 0.0:
-        vt = v - vn * normal
-        vt_norm = wp.length(vt)
-        if vt_norm > 0.0:
-            vt = vt * wp.max(0.0, 1.0 + friction * vn / vt_norm)
-        return vt
-    return v
+def _face_condition(
+    node: wp.vec3i,
+    axis: int,
+    cell_counts: wp.vec3i,
+    condition_lower: wp.vec3i,
+    condition_upper: wp.vec3i,
+):
+    """Condition of the domain face along ``axis`` that contains a node, and its inward normal sign."""
+    if node[axis] == 0:
+        return condition_lower[axis], 1.0
+    if node[axis] == cell_counts[axis] + 1:
+        return condition_upper[axis], -1.0
+    return BOUNDARY_FREE, 0.0
 
 
 @wp.func
@@ -237,16 +238,36 @@ def apply_domain_boundaries(
     condition_upper: wp.vec3i,
     friction_lower: wp.vec3,
     friction_upper: wp.vec3,
+    friction_scale: float,
 ):
-    """Apply the conditions of all domain faces that contain a node."""
+    """Apply the conditions of all domain faces that contain a node.
+
+    Normal constraints of all faces apply first. Coulomb friction then
+    reduces the remaining velocity, tangential to the walls in contact, by the
+    sum of their friction coefficients times the removed normal velocities, so
+    that edge and corner nodes do not depend on the order of the faces.
+    ``friction_scale`` zero applies the normal constraints only.
+    """
+    fixed = bool(False)
+    friction_capacity = float(0.0)
     for axis in range(3):
-        normal = wp.vec3(0.0)
-        if node[axis] == 0:
-            normal[axis] = 1.0
-            v = _apply_wall(v, normal, condition_lower[axis], friction_lower[axis])
-        elif node[axis] == cell_counts[axis] + 1:
-            normal[axis] = -1.0
-            v = _apply_wall(v, normal, condition_upper[axis], friction_upper[axis])
+        condition, inward = _face_condition(node, axis, cell_counts, condition_lower, condition_upper)
+        vn = inward * v[axis]
+        if condition == BOUNDARY_FIXED:
+            fixed = True
+        elif condition == BOUNDARY_SLIP:
+            v[axis] = 0.0
+        elif condition == BOUNDARY_FRICTION and vn < 0.0:
+            v[axis] = 0.0
+            friction = friction_lower[axis]
+            if inward < 0.0:
+                friction = friction_upper[axis]
+            friction_capacity += friction * (-vn)
+    if fixed:
+        return wp.vec3(0.0)
+    speed = wp.length(v)
+    if friction_capacity > 0.0 and speed > 0.0:
+        v = v * wp.max(0.0, 1.0 - friction_scale * friction_capacity / speed)
     return v
 
 
@@ -256,6 +277,7 @@ def update_grid_velocity(
     grid_mass: wp.array3d[float],
     grid_momentum: wp.array3d[wp.vec3],
     grid_force: wp.array3d[wp.vec3],
+    grid_contact: wp.array3d[wp.int32],
     dt: float,
     local_damping: float,
     inv_mass_scaling: float,
@@ -270,7 +292,10 @@ def update_grid_velocity(
     """Integrate the nodal momentum with local damping and apply the domain-face conditions.
 
     With ``forces_in_momentum``, the momentum already includes the force
-    impulse and the grid force array is not read.
+    impulse and the grid force array is not read. Local damping skips the
+    components normal to the slip and fixed faces of a node, and nodes on
+    friction faces or in contact with shapes: damping their forces would
+    change the Coulomb friction limits.
     """
     i, j, k = wp.tid()
     mass = grid_mass[i, j, k]
@@ -279,38 +304,54 @@ def update_grid_velocity(
         grid_velocity_new[i, j, k] = wp.vec3(0.0)
         return
 
+    node = wp.vec3i(i, j, k)
     v = grid_momentum[i, j, k] / mass
     v_new = v
     if forces_in_momentum == 0:
         f = grid_force[i, j, k]
-        if local_damping > 0.0:
+        damped = local_damping > 0.0 and grid_contact[i, j, k] == 0
+        free_axes = wp.vec3(1.0)
+        for axis in range(3):
+            condition, _inward = _face_condition(node, axis, grid.cell_counts, condition_lower, condition_upper)
+            if condition == BOUNDARY_FRICTION:
+                damped = False
+            elif condition != BOUNDARY_FREE:
+                free_axes[axis] = 0.0
+        if damped:
             # Cundall's local damping opposes the velocity with a fraction of the unbalanced force.
             for axis in range(3):
-                f[axis] = f[axis] - local_damping * wp.abs(f[axis]) * wp.sign(v[axis])
+                if free_axes[axis] > 0.0 and v[axis] != 0.0:
+                    f[axis] = f[axis] - local_damping * wp.abs(f[axis]) * wp.sign(v[axis])
         v_new = v + f * (dt * inv_mass_scaling / mass)
     grid_velocity[i, j, k] = v
     grid_velocity_new[i, j, k] = apply_domain_boundaries(
         v_new,
-        wp.vec3i(i, j, k),
+        node,
         grid.cell_counts,
         condition_lower,
         condition_upper,
         friction_lower,
         friction_upper,
+        1.0,
     )
 
 
 @wp.func
-def _shape_distance(geo_type: int, scale: wp.vec3, source: wp.handle, x: wp.vec3, max_distance: float):
+def _shape_distance(
+    geo_type: int, scale: wp.vec3, source: wp.handle, mesh_properties: int, x: wp.vec3, max_distance: float
+):
     """Signed distance and outward normal of a point in a shape's frame, positive outside.
 
-    Planes are solid below their surface within their extent; points farther
-    than ``max_distance`` from a mesh count as outside.
+    Planes are solid below their surface, within their extent when both
+    extents are positive and everywhere otherwise, as in Newton's plane
+    distance. Meshes take the inside/outside sign method of Newton's particle
+    contacts; points farther than ``max_distance`` from a mesh count as outside.
     """
     d = float(1.0e10)
     n = wp.vec3(0.0, 0.0, 1.0)
     if geo_type == GeoType.PLANE:
-        if (scale[0] <= 0.0 or wp.abs(x[0]) <= 0.5 * scale[0]) and (scale[1] <= 0.0 or wp.abs(x[1]) <= 0.5 * scale[1]):
+        finite = scale[0] > 0.0 and scale[1] > 0.0
+        if not finite or (wp.abs(x[0]) <= 0.5 * scale[0] and wp.abs(x[1]) <= 0.5 * scale[1]):
             d = x[2]
     elif geo_type == GeoType.SPHERE:
         d = sdf_sphere(x, scale[0])
@@ -332,7 +373,9 @@ def _shape_distance(geo_type: int, scale: wp.vec3, source: wp.handle, x: wp.vec3
         n = sdf_ellipsoid_grad(x, scale)
     elif geo_type == GeoType.MESH or geo_type == GeoType.CONVEX_MESH:
         min_scale = wp.min(wp.min(wp.abs(scale[0]), wp.abs(scale[1])), wp.abs(scale[2]))
-        query = wp.mesh_query_point_sign_normal(source, wp.cw_div(x, scale), max_distance / min_scale)
+        query = mesh_query_point_sign(
+            source, wp.cw_div(x, scale), max_distance / min_scale, resolve_mesh_sign_method(mesh_properties)
+        )
         if query.result:
             closest = wp.cw_mul(wp.mesh_eval_position(source, query.face, query.u, query.v), scale)
             delta = x - closest
@@ -352,6 +395,7 @@ class ColliderData:
     shape_type: wp.array[wp.int32]
     shape_scale: wp.array[wp.vec3]
     shape_source_ptr: wp.array[wp.handle]
+    shape_mesh_properties: wp.array[wp.int32]
     shape_collision_radius: wp.array[float]
     shape_material_mu: wp.array[float]
     body_q: wp.array[wp.transform]
@@ -389,11 +433,23 @@ def _collider_contact(colliders: ColliderData, collider: int, x: wp.vec3, elapse
         velocity = velocity_at_point(twist, x - new_com)
     geo_type = colliders.shape_type[shape]
     radius = colliders.shape_collision_radius[shape]
-    if geo_type != GeoType.PLANE and wp.length(x - wp.transform_get_translation(pose)) > radius + margin:
+    # Primitives are centered on their origin; mesh bounding spheres are centered on the mesh's
+    # local bounds, so meshes rely on the bounded distance query instead.
+    is_mesh = geo_type == GeoType.MESH or geo_type == GeoType.CONVEX_MESH
+    if (
+        geo_type != GeoType.PLANE
+        and not is_mesh
+        and wp.length(x - wp.transform_get_translation(pose)) > radius + margin
+    ):
         return float(1.0e10), wp.vec3(0.0, 0.0, 1.0), velocity
     local = wp.transform_point(wp.transform_inverse(pose), x)
     d, n = _shape_distance(
-        geo_type, colliders.shape_scale[shape], colliders.shape_source_ptr[shape], local, 2.0 * radius + margin
+        geo_type,
+        colliders.shape_scale[shape],
+        colliders.shape_source_ptr[shape],
+        colliders.shape_mesh_properties[shape],
+        local,
+        2.0 * radius + margin,
     )
     return d, wp.transform_vector(pose, n), velocity
 
@@ -438,6 +494,7 @@ def collide_grid_with_shapes(
     grid_contact: wp.array3d[wp.int32],
     colliders: ColliderData,
     elapsed: float,
+    friction_scale: float,
     grid_velocity: wp.array3d[wp.vec3],
 ):
     """Stop grid nodes of touching material from moving into collider shapes, with Coulomb friction.
@@ -447,7 +504,7 @@ def collide_grid_with_shapes(
     contact from the particles keeps approaching material from stopping
     before it reaches the shape; including nodes outside the shape spreads the
     contact force of resting material over the nodes whose basis functions
-    overlap the surface.
+    overlap the surface. ``friction_scale`` zero applies the normal constraint only.
     """
     i, j, k = wp.tid()
     if grid_mass[i, j, k] <= 0.0 or grid_contact[i, j, k] == 0:
@@ -469,7 +526,9 @@ def collide_grid_with_shapes(
             vt = relative - vn * normal
             vt_norm = wp.length(vt)
             if vt_norm > 0.0:
-                vt = vt * wp.max(0.0, 1.0 + colliders.shape_material_mu[colliders.shapes[c]] * vn / vt_norm)
+                vt = vt * wp.max(
+                    0.0, 1.0 + friction_scale * colliders.shape_material_mu[colliders.shapes[c]] * vn / vt_norm
+                )
             v = shape_velocity + vt
     grid_velocity[i, j, k] = v
 
@@ -576,7 +635,11 @@ def normalize_grid_momentum(
     friction_upper: wp.vec3,
     grid_velocity: wp.array3d[wp.vec3],
 ):
-    """Convert remapped nodal momentum to velocity and apply the domain-face conditions."""
+    """Convert remapped nodal momentum to velocity and apply the normal constraints of the domain faces.
+
+    Friction already acted on the momentum update that the particles carry,
+    so it is not applied to the remapped velocities again.
+    """
     i, j, k = wp.tid()
     mass = grid_mass[i, j, k]
     if mass <= 0.0:
@@ -590,6 +653,7 @@ def normalize_grid_momentum(
         condition_upper,
         friction_lower,
         friction_upper,
+        0.0,
     )
 
 
@@ -608,11 +672,18 @@ def update_particle_stress(
     particle_q_new: wp.array[wp.vec3],
     dt: float,
     particle_q: wp.array[wp.vec3],
+    particle_qd: wp.array[wp.vec3],
+    particle_qd_grad: wp.array[wp.mat33],
     particle_stress: wp.array[wp.mat33],
     particle_plastic_strain: wp.array[float],
     particle_volume_ratio: wp.array[float],
 ):
-    """Update stress and volume from the grid velocity gradient, then move the particles."""
+    """Update stress and volume from the grid velocity gradient, then move the particles.
+
+    Particles that would leave the domain stay on its faces and lose their
+    outward velocity component, including the matching row of their affine
+    velocity, so that they do not keep driving the face nodes outward.
+    """
     p = wp.tid()
     if not _is_simulated(particle_flags[p]):
         return
@@ -651,7 +722,27 @@ def update_particle_stress(
         grid.lower
         + wp.vec3(float(grid.cell_counts[0]), float(grid.cell_counts[1]), float(grid.cell_counts[2])) * grid.cell_size
     )
-    particle_q[p] = wp.min(wp.max(particle_q_new[p], grid.lower), upper)
+    x = particle_q_new[p]
+    v = particle_qd[p]
+    affine = particle_qd_grad[p]
+    clamped = bool(False)
+    for axis in range(3):
+        outward = 0.0
+        if x[axis] < grid.lower[axis]:
+            x[axis] = grid.lower[axis]
+            outward = -1.0
+        elif x[axis] > upper[axis]:
+            x[axis] = upper[axis]
+            outward = 1.0
+        if outward != 0.0 and outward * v[axis] > 0.0:
+            clamped = True
+            v[axis] = 0.0
+            for column in range(3):
+                affine[axis, column] = 0.0
+    particle_q[p] = x
+    if clamped:
+        particle_qd[p] = v
+        particle_qd_grad[p] = affine
 
 
 @wp.kernel
