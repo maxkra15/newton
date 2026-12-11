@@ -170,6 +170,70 @@ def test_geostatic_initial_stress(test, device):
     test.assertLess(np.abs(state.particle_q.numpy()[:, 2] - z0).max(), 1.0e-5)
 
 
+def test_plane_strain(test, device):
+    """Support a plane-strain Mohr-Coulomb column with a single particle across a thin slab.
+
+    The column stands between roller walls on a fixed base. Its particles lie
+    on the mid-plane of a slab two cells thick, where they carry no mass to
+    the slab faces, or across a slab one cell thick. With
+    ``Config.plane_strain_axis``, the column carries its weight with the
+    oedometric out-of-plane stress ``nu / (1 - nu) sigma_v`` and keeps its
+    volume. Without it, the slab's interior nodes moved apart unresisted:
+    the base carried 70 % of the weight and particle volumes grew by 20 %.
+    """
+    voxel_size, spacing, width, height = 0.1, 0.05, 0.2, 1.0
+    for slab_cells in (2, 1):
+        depth = slab_cells * voxel_size
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+        SolverExplicitMPM.register_custom_attributes(builder)
+        volume = spacing * depth * spacing
+        builder.add_particle_grid(
+            pos=wp.vec3(0.5 * spacing, 0.5 * depth, 0.5 * spacing),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=round(width / spacing),
+            dim_y=1,
+            dim_z=round(height / spacing),
+            cell_x=spacing,
+            cell_y=depth,
+            cell_z=spacing,
+            mass=_DENSITY * volume,
+            jitter=0.0,
+            radius_mean=0.5 * volume ** (1.0 / 3.0),
+        )
+        model = builder.finalize(device=device)
+        model.explicit_mpm.young_modulus.fill_(_YOUNG_MODULUS)
+        model.explicit_mpm.poisson_ratio.fill_(_POISSON_RATIO)
+        solver = SolverExplicitMPM(
+            model,
+            SolverExplicitMPM.Config(
+                domain_lower=(0.0, 0.0, 0.0),
+                domain_upper=(width, depth, height + 2.0 * voxel_size),
+                voxel_size=voxel_size,
+                boundary_lower=(_BC.SLIP, _BC.SLIP, _BC.FIXED),
+                boundary_upper=(_BC.SLIP, _BC.SLIP, _BC.FREE),
+                local_damping=0.7,
+                plane_strain_axis=1,
+            ),
+        )
+        state = model.state()
+        z0 = state.particle_q.numpy()[:, 2].copy()
+
+        _simulate(solver, state, duration=0.3, frame_count=15)
+
+        message = f"slab of {slab_cells} cells"
+        stress = state.explicit_mpm.particle_stress.numpy()
+        base = np.isclose(z0, z0.min())
+        test.assertAlmostEqual(
+            stress[base, 2, 2].mean() / (-_DENSITY * _GRAVITY * (height - z0.min())), 1.0, delta=0.02, msg=message
+        )
+        np.testing.assert_allclose(state.explicit_mpm.particle_volume_ratio.numpy(), 1.0, atol=0.01, err_msg=message)
+        np.testing.assert_allclose(
+            stress[:, 1, 1] / stress[:, 2, 2], _POISSON_RATIO / (1.0 - _POISSON_RATIO), rtol=0.01, err_msg=message
+        )
+        np.testing.assert_allclose(state.particle_q.numpy()[:, 1], 0.5 * depth, atol=1.0e-6, err_msg=message)
+
+
 def test_affine_velocity_transfer(test, device):
     """Carry an affine velocity field through the grid and back exactly, also next to the walls."""
     rng = np.random.default_rng(42)
@@ -524,6 +588,9 @@ def test_invalid_configuration(test, device):
         {"local_damping": -0.1},
         {"update_scheme": "usf"},
         {"domain_lower": (0.1, 0.0, 0.0), "domain_upper": (0.5, 0.4, 0.4)},
+        {"plane_strain_axis": 3},
+        {"plane_strain_axis": 1, "boundary_lower": (_BC.SLIP, _BC.FIXED, _BC.SLIP)},
+        {"plane_strain_axis": 0, "domain_upper": (0.4, 0.1, 0.4)},
     ):
         with test.subTest(**{key: str(value) for key, value in kwargs.items()}):
             with test.assertRaises(ValueError):
@@ -550,6 +617,7 @@ for name, func in (
     ("test_oedometer", test_oedometer),
     ("test_geostatic_gravity_loading", test_geostatic_gravity_loading),
     ("test_geostatic_initial_stress", test_geostatic_initial_stress),
+    ("test_plane_strain", test_plane_strain),
 ):
     add_function_test(TestExplicitMPMQuasiStatic, name, func, devices=devices)
 add_function_test(TestExplicitMPMQuasiStatic, "test_invalid_configuration", test_invalid_configuration, devices=["cpu"])

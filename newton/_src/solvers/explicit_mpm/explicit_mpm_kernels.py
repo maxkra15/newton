@@ -93,7 +93,9 @@ def _axis_basis(xi: float, cell_count: int):
 
     Args:
         xi: Coordinate along the axis in cell units from the lower domain face.
-        cell_count: Number of cells along the axis, at least two.
+        cell_count: Number of cells along the axis. A single cell, allowed
+            only along the plane-strain axis, uses the quadratic Bernstein
+            polynomials of the knots 0, 0, 0, 1, 1, 1.
 
     Returns:
         The first node index, the three weights, their derivatives with
@@ -103,6 +105,8 @@ def _axis_basis(xi: float, cell_count: int):
     c = wp.clamp(int(wp.floor(x)), 0, cell_count - 1)
     t = x - float(c)
     s = 1.0 - t
+    if cell_count == 1:
+        return 0, wp.vec3(s * s, 2.0 * s * t, t * t), wp.vec3(-2.0 * s, 2.0 * (s - t), 2.0 * t), wp.vec3(0.0, 0.5, 1.0)
     w = wp.vec3(0.5 * s * s, 0.75 - (t - 0.5) * (t - 0.5), 0.5 * t * t)
     dw = wp.vec3(-s, 1.0 - 2.0 * t, t)
     pos = wp.vec3(float(c) - 0.5, float(c) + 0.5, float(c) + 1.5)
@@ -135,6 +139,28 @@ def _node_coordinate(node: int, cell_count: int):
     if node == cell_count + 1:
         return float(cell_count)
     return float(node) - 0.5
+
+
+@wp.func
+def _plane_strain_vector(v: wp.vec3, axis: int):
+    """Zero the component of a velocity along the plane-strain axis; a negative axis leaves it unchanged."""
+    if axis >= 0:
+        v[axis] = 0.0
+    return v
+
+
+@wp.func
+def _plane_strain_matrix(m: wp.mat33, axis: int):
+    """Zero the row and column of a velocity gradient along the plane-strain axis.
+
+    The row holds the gradient of the out-of-plane velocity, the column the
+    out-of-plane derivatives of the in-plane velocity; both vanish in plane strain.
+    """
+    if axis >= 0:
+        for k in range(3):
+            m[axis, k] = 0.0
+            m[k, axis] = 0.0
+    return m
 
 
 @wp.func
@@ -286,6 +312,7 @@ def update_grid_velocity(
     condition_upper: wp.vec3i,
     friction_lower: wp.vec3,
     friction_upper: wp.vec3,
+    plane_strain_axis: int,
     grid_velocity: wp.array3d[wp.vec3],
     grid_velocity_new: wp.array3d[wp.vec3],
 ):
@@ -323,8 +350,8 @@ def update_grid_velocity(
                 if free_axes[axis] > 0.0 and v[axis] != 0.0:
                     f[axis] = f[axis] - local_damping * wp.abs(f[axis]) * wp.sign(v[axis])
         v_new = v + f * (dt * inv_mass_scaling / mass)
-    grid_velocity[i, j, k] = v
-    grid_velocity_new[i, j, k] = apply_domain_boundaries(
+    grid_velocity[i, j, k] = _plane_strain_vector(v, plane_strain_axis)
+    v_new = apply_domain_boundaries(
         v_new,
         node,
         grid.cell_counts,
@@ -334,6 +361,7 @@ def update_grid_velocity(
         friction_upper,
         1.0,
     )
+    grid_velocity_new[i, j, k] = _plane_strain_vector(v_new, plane_strain_axis)
 
 
 @wp.func
@@ -495,6 +523,7 @@ def collide_grid_with_shapes(
     colliders: ColliderData,
     elapsed: float,
     friction_scale: float,
+    plane_strain_axis: int,
     grid_velocity: wp.array3d[wp.vec3],
 ):
     """Stop grid nodes of touching material from moving into collider shapes, with Coulomb friction.
@@ -530,7 +559,7 @@ def collide_grid_with_shapes(
                     0.0, 1.0 + friction_scale * colliders.shape_material_mu[colliders.shapes[c]] * vn / vt_norm
                 )
             v = shape_velocity + vt
-    grid_velocity[i, j, k] = v
+    grid_velocity[i, j, k] = _plane_strain_vector(v, plane_strain_axis)
 
 
 @wp.kernel
@@ -542,6 +571,7 @@ def grid_to_particle(
     dt: float,
     apic: int,
     flip_fraction: float,
+    plane_strain_axis: int,
     particle_q: wp.array[wp.vec3],
     particle_qd: wp.array[wp.vec3],
     particle_qd_grad: wp.array[wp.mat33],
@@ -584,9 +614,11 @@ def grid_to_particle(
             1.0 / (wp.max(inertia[1], _MIN_APIC_INERTIA) * h2),
             1.0 / (wp.max(inertia[2], _MIN_APIC_INERTIA) * h2),
         )
-        particle_qd_grad[p] = b * wp.diag(inv_inertia)
+        particle_qd_grad[p] = _plane_strain_matrix(b * wp.diag(inv_inertia), plane_strain_axis)
 
-    particle_qd[p] = (1.0 - flip_fraction) * v_pic + flip_fraction * (particle_qd[p] + dv)
+    particle_qd[p] = _plane_strain_vector(
+        (1.0 - flip_fraction) * v_pic + flip_fraction * (particle_qd[p] + dv), plane_strain_axis
+    )
     particle_q_new[p] = x + dt * v_pic
 
 
@@ -633,6 +665,7 @@ def normalize_grid_momentum(
     condition_upper: wp.vec3i,
     friction_lower: wp.vec3,
     friction_upper: wp.vec3,
+    plane_strain_axis: int,
     grid_velocity: wp.array3d[wp.vec3],
 ):
     """Convert remapped nodal momentum to velocity and apply the normal constraints of the domain faces.
@@ -645,7 +678,7 @@ def normalize_grid_momentum(
     if mass <= 0.0:
         grid_velocity[i, j, k] = wp.vec3(0.0)
         return
-    grid_velocity[i, j, k] = apply_domain_boundaries(
+    v = apply_domain_boundaries(
         grid_momentum[i, j, k] / mass,
         wp.vec3i(i, j, k),
         grid.cell_counts,
@@ -655,6 +688,7 @@ def normalize_grid_momentum(
         friction_upper,
         0.0,
     )
+    grid_velocity[i, j, k] = _plane_strain_vector(v, plane_strain_axis)
 
 
 @wp.kernel
@@ -671,6 +705,7 @@ def update_particle_stress(
     tensile_strength: wp.array[float],
     particle_q_new: wp.array[wp.vec3],
     dt: float,
+    plane_strain_axis: int,
     particle_q: wp.array[wp.vec3],
     particle_qd: wp.array[wp.vec3],
     particle_qd_grad: wp.array[wp.mat33],
@@ -699,7 +734,7 @@ def update_particle_stress(
             for k in range(3):
                 grad = wp.vec3(dwx[i] * wy[j] * wz[k], wx[i] * dwy[j] * wz[k], wx[i] * wy[j] * dwz[k])
                 velocity_gradient += wp.outer(grid_velocity[cx + i, cy + j, cz + k], grad)
-    velocity_gradient = velocity_gradient * grid.inv_cell_size
+    velocity_gradient = _plane_strain_matrix(velocity_gradient * grid.inv_cell_size, plane_strain_axis)
 
     stress, plastic_strain = update_stress(
         particle_stress[p],

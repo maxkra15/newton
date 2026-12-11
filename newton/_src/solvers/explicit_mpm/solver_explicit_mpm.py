@@ -143,6 +143,10 @@ class SolverExplicitMPM(SolverBase):
     leave the domain: a particle that would cross a free face stops on it
     (see :attr:`BoundaryCondition.FREE`).
 
+    Set :attr:`Config.plane_strain_axis` for plane-strain analyses with a
+    single particle across a thin slab; without it, a slab needs at least one
+    particle per cell across.
+
     Particles also collide with the shapes of the model that set
     :attr:`~newton.ShapeFlags.COLLIDE_PARTICLES` and belong to the particles'
     world or the global world: planes, spheres, capsules, ellipsoids,
@@ -380,6 +384,25 @@ class SolverExplicitMPM(SolverBase):
         above one only for quasi-static problems.
         """
 
+        plane_strain_axis: int | None = None
+        """Axis (0, 1, or 2) normal to the plane of a plane-strain analysis, or ``None`` for 3D.
+
+        The grid velocity along this axis, the velocity gradients involving
+        it, and the matching parts of the APIC affine velocities are zero, so
+        the out-of-plane strain rate vanishes exactly and the out-of-plane
+        stress follows from the in-plane strains. Model the plane as a slab of
+        one or more cells along the axis with a single particle across; the
+        faces normal to the axis must be :attr:`BoundaryCondition.SLIP` or
+        :attr:`BoundaryCondition.FREE`. Velocities, forces, and gravity along
+        the axis have no effect.
+
+        Without this option, a slab between slip faces needs at least one
+        particle per cell across: particles on the mid-plane of a two-cell
+        slab carry no mass to the face nodes, so nothing resists the
+        out-of-plane motion of the interior nodes, and spurious out-of-plane
+        strain corrupts the stresses.
+        """
+
     @classmethod
     @override
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -505,12 +528,21 @@ class SolverExplicitMPM(SolverBase):
         upper = np.asarray(config.domain_upper, dtype=np.float64)
         if lower.shape != (3,) or upper.shape != (3,) or not np.all(np.isfinite(lower) & np.isfinite(upper)):
             raise ValueError("domain_lower and domain_upper must be finite 3D points.")
+        plane_strain_axis = config.plane_strain_axis
+        if plane_strain_axis is not None and (
+            isinstance(plane_strain_axis, bool) or plane_strain_axis not in (0, 1, 2)
+        ):
+            raise ValueError(f"plane_strain_axis must be 0, 1, 2, or None, got {plane_strain_axis!r}.")
         extent = upper - lower
         cell_counts = np.rint(extent / h).astype(np.int64)
-        if np.any(cell_counts < 2) or np.any(np.abs(cell_counts * h - extent) > 1.0e-6 * np.maximum(extent, h)):
+        # A plane-strain slab may be one cell thick; other axes need two cells for the clamped basis.
+        min_cells = np.full(3, 2)
+        if plane_strain_axis is not None:
+            min_cells[plane_strain_axis] = 1
+        if np.any(cell_counts < min_cells) or np.any(np.abs(cell_counts * h - extent) > 1.0e-6 * np.maximum(extent, h)):
             raise ValueError(
-                f"Each domain extent must be a multiple of voxel_size of at least two cells; got extents "
-                f"{extent.tolist()} for voxel_size {h}."
+                f"Each domain extent must be a multiple of voxel_size of at least two cells, or one along "
+                f"plane_strain_axis; got extents {extent.tolist()} for voxel_size {h}."
             )
 
         conditions = []
@@ -537,6 +569,15 @@ class SolverExplicitMPM(SolverBase):
                     stacklevel=external_stacklevel(),
                 )
             frictions.append(values)
+
+        if plane_strain_axis is not None:
+            allowed = (SolverExplicitMPM.BoundaryCondition.SLIP, SolverExplicitMPM.BoundaryCondition.FREE)
+            faces = (conditions[0][plane_strain_axis], conditions[1][plane_strain_axis])
+            if any(condition not in allowed for condition in faces):
+                raise ValueError(
+                    f"The faces normal to plane_strain_axis {plane_strain_axis} must be SLIP or FREE, got "
+                    f"{[condition.name for condition in faces]}; they would act on the in-plane velocity."
+                )
 
         if config.transfer_scheme not in ("apic", "pic"):
             raise ValueError(f"transfer_scheme must be 'apic' or 'pic', got {config.transfer_scheme!r}.")
@@ -571,6 +612,7 @@ class SolverExplicitMPM(SolverBase):
         self._substep_dt = None if config.substep_dt is None else float(config.substep_dt)
         self._local_damping = float(config.local_damping)
         self._mass_scaling = float(config.mass_scaling)
+        self._plane_strain_axis = -1 if plane_strain_axis is None else int(plane_strain_axis)
         # Local damping and FLIP need the nodal forces apart from the momentum.
         self._forces_in_momentum = self._local_damping == 0.0 and self._flip_fraction == 0.0
 
@@ -786,7 +828,15 @@ class SolverExplicitMPM(SolverBase):
         wp.launch(
             collide_grid_with_shapes,
             dim=self._grid_mass.shape,
-            inputs=[self._grid, self._grid_mass, self._grid_contact, colliders, elapsed, friction_scale],
+            inputs=[
+                self._grid,
+                self._grid_mass,
+                self._grid_contact,
+                colliders,
+                elapsed,
+                friction_scale,
+                self._plane_strain_axis,
+            ],
             outputs=[velocity],
             device=self.model.device,
         )
@@ -852,6 +902,7 @@ class SolverExplicitMPM(SolverBase):
                 1.0 / self._mass_scaling,
                 int(self._forces_in_momentum),
                 *boundaries,
+                self._plane_strain_axis,
             ],
             outputs=[self._grid_velocity, self._grid_velocity_new],
             device=device,
@@ -869,6 +920,7 @@ class SolverExplicitMPM(SolverBase):
                 dt,
                 self._apic,
                 self._flip_fraction,
+                self._plane_strain_axis,
             ],
             outputs=[state.particle_q, state.particle_qd, attributes.particle_qd_grad, self._particle_q_new],
             device=device,
@@ -897,7 +949,7 @@ class SolverExplicitMPM(SolverBase):
             wp.launch(
                 normalize_grid_momentum,
                 dim=grid_shape,
-                inputs=[grid, self._grid_mass, self._grid_momentum, *boundaries],
+                inputs=[grid, self._grid_mass, self._grid_momentum, *boundaries, self._plane_strain_axis],
                 outputs=[strain_velocity],
                 device=device,
             )
@@ -921,6 +973,7 @@ class SolverExplicitMPM(SolverBase):
                 material.tensile_strength,
                 self._particle_q_new,
                 dt,
+                self._plane_strain_axis,
             ],
             outputs=[
                 state.particle_q,
