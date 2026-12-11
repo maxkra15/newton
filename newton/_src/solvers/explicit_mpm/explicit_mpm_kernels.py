@@ -1,0 +1,486 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Grid and particle kernels of the explicit MPM solver.
+
+The background grid is a dense, uniform box of cells of size ``h``. Velocities
+are interpolated with tensor products of quadratic B-splines on a clamped
+(open) knot vector whose knots are the cell faces, with three coinciding knots
+at each domain face (de Boor 1978; Piegl & Tiller 1997). Along an axis with
+``n`` cells this gives ``n + 2`` basis functions: interior ones are the uniform
+quadratic B-splines centered at cell centers, and the first and last ones are
+interpolatory at the domain faces. The basis is a partition of unity that
+reproduces linear fields inside the domain, and the velocity at a face equals
+the value of its boundary node, so boundary conditions act exactly at the
+walls. Each node's position is its Greville abscissa: the face for boundary
+nodes and the cell center otherwise.
+
+References:
+    - C. de Boor (1978). A Practical Guide to Splines. Springer.
+    - L. Piegl, W. Tiller (1997). The NURBS Book, 2nd ed. Springer.
+    - M. Steffen, R. M. Kirby, M. Berzins (2008). Analysis and reduction of
+      quadrature errors in the material point method (MPM). International
+      Journal for Numerical Methods in Engineering 76(6), 922-948.
+    - C. Jiang, C. Schroeder, A. Selle, J. Teran, A. Stomakhin (2015). The
+      affine particle-in-cell method. ACM Transactions on Graphics 34(4), 51.
+    - P. A. Cundall (1987). Distinct element models of rock and soil
+      structure. In: E. T. Brown (ed.), Analytical and Computational Methods
+      in Engineering Rock Mechanics, 129-163. Allen & Unwin.
+"""
+
+from __future__ import annotations
+
+import warp as wp
+
+from ...geometry import ParticleFlags
+from .mohr_coulomb import update_stress
+
+BOUNDARY_FREE = wp.constant(0)
+BOUNDARY_FIXED = wp.constant(1)
+BOUNDARY_SLIP = wp.constant(2)
+BOUNDARY_FRICTION = wp.constant(3)
+
+_MIN_APIC_INERTIA = wp.constant(1.0e-6)
+"""Lower bound of the APIC inertia tensor diagonal, relative to the squared cell size."""
+
+
+@wp.struct
+class GridData:
+    """Dense background grid geometry."""
+
+    lower: wp.vec3
+    """Lower domain corner [m]."""
+    cell_size: float
+    """Cell size [m]."""
+    inv_cell_size: float
+    """Inverse cell size [1/m]."""
+    cell_counts: wp.vec3i
+    """Number of cells along each axis; the node counts are two larger."""
+
+
+@wp.func
+def _axis_basis(xi: float, cell_count: int):
+    """Evaluate the clamped quadratic B-splines that are nonzero at grid coordinate ``xi``.
+
+    Args:
+        xi: Coordinate along the axis in cell units from the lower domain face.
+        cell_count: Number of cells along the axis, at least two.
+
+    Returns:
+        The first node index, the three weights, their derivatives with
+        respect to ``xi``, and the three node positions in cell units.
+    """
+    x = wp.clamp(xi, 0.0, float(cell_count))
+    c = wp.clamp(int(wp.floor(x)), 0, cell_count - 1)
+    t = x - float(c)
+    s = 1.0 - t
+    w = wp.vec3(0.5 * s * s, 0.75 - (t - 0.5) * (t - 0.5), 0.5 * t * t)
+    dw = wp.vec3(-s, 1.0 - 2.0 * t, t)
+    pos = wp.vec3(float(c) - 0.5, float(c) + 0.5, float(c) + 1.5)
+    if c == 0:
+        # Knots 0, 0, 0, 1: the face node is interpolatory, the next one is modified.
+        w[0] = s * s
+        w[1] = t * (2.0 - 1.5 * t)
+        dw[0] = -2.0 * s
+        dw[1] = 2.0 - 3.0 * t
+        pos[0] = 0.0
+    if c == cell_count - 1:
+        w[2] = t * t
+        w[1] = s * (2.0 - 1.5 * s)
+        dw[2] = 2.0 * t
+        dw[1] = 1.0 - 3.0 * t
+        pos[2] = float(cell_count)
+    return c, w, dw, pos
+
+
+@wp.func
+def _grid_coordinates(grid: GridData, x: wp.vec3):
+    return (x - grid.lower) * grid.inv_cell_size
+
+
+@wp.func
+def particle_volume(radius: float, volume_ratio: float):
+    """Current particle volume [m^3] of a particle that fills a cube of edge ``2 * radius``."""
+    edge = 2.0 * radius
+    return edge * edge * edge * volume_ratio
+
+
+@wp.func
+def _is_simulated(flags: wp.int32):
+    return (flags & ParticleFlags.ACTIVE) != 0
+
+
+@wp.kernel
+def particle_to_grid(
+    grid: GridData,
+    particle_q: wp.array[wp.vec3],
+    particle_qd: wp.array[wp.vec3],
+    particle_qd_grad: wp.array[wp.mat33],
+    particle_mass: wp.array[float],
+    particle_radius: wp.array[float],
+    particle_volume_ratio: wp.array[float],
+    particle_stress: wp.array[wp.mat33],
+    particle_flags: wp.array[wp.int32],
+    particle_world: wp.array[wp.int32],
+    particle_f: wp.array[wp.vec3],
+    gravity: wp.array[wp.vec3],
+    apic: int,
+    grid_mass: wp.array3d[float],
+    grid_momentum: wp.array3d[wp.vec3],
+    grid_force: wp.array3d[wp.vec3],
+):
+    """Scatter particle mass, momentum, and internal and external forces to the grid."""
+    p = wp.tid()
+    if not _is_simulated(particle_flags[p]):
+        return
+
+    xi = _grid_coordinates(grid, particle_q[p])
+    cx, wx, dwx, px = _axis_basis(xi[0], grid.cell_counts[0])
+    cy, wy, dwy, py = _axis_basis(xi[1], grid.cell_counts[1])
+    cz, wz, dwz, pz = _axis_basis(xi[2], grid.cell_counts[2])
+
+    mass = particle_mass[p]
+    velocity = particle_qd[p]
+    affine = wp.mat33(0.0)
+    if apic != 0:
+        affine = particle_qd_grad[p]
+    # Internal force -V sigma grad(N) and the external force distributed with N.
+    stress_volume = particle_stress[p] * (
+        -particle_volume(particle_radius[p], particle_volume_ratio[p]) * grid.inv_cell_size
+    )
+    external = mass * gravity[particle_world[p]]
+    if particle_f:
+        external += particle_f[p]
+
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                w = wx[i] * wy[j] * wz[k]
+                grad = wp.vec3(dwx[i] * wy[j] * wz[k], wx[i] * dwy[j] * wz[k], wx[i] * wy[j] * dwz[k])
+                offset = wp.vec3(px[i] - xi[0], py[j] - xi[1], pz[k] - xi[2]) * grid.cell_size
+                wp.atomic_add(grid_mass, cx + i, cy + j, cz + k, w * mass)
+                wp.atomic_add(grid_momentum, cx + i, cy + j, cz + k, (w * mass) * (velocity + affine * offset))
+                wp.atomic_add(grid_force, cx + i, cy + j, cz + k, w * external + stress_volume * grad)
+
+
+@wp.func
+def _apply_wall(v: wp.vec3, normal: wp.vec3, condition: int, friction: float):
+    """Apply a domain-face condition to a node velocity; ``normal`` points into the domain."""
+    if condition == BOUNDARY_FIXED:
+        return wp.vec3(0.0)
+    vn = wp.dot(v, normal)
+    if condition == BOUNDARY_SLIP:
+        return v - vn * normal
+    if condition == BOUNDARY_FRICTION and vn < 0.0:
+        vt = v - vn * normal
+        vt_norm = wp.length(vt)
+        if vt_norm > 0.0:
+            vt = vt * wp.max(0.0, 1.0 + friction * vn / vt_norm)
+        return vt
+    return v
+
+
+@wp.func
+def apply_domain_boundaries(
+    v: wp.vec3,
+    node: wp.vec3i,
+    cell_counts: wp.vec3i,
+    condition_lower: wp.vec3i,
+    condition_upper: wp.vec3i,
+    friction_lower: wp.vec3,
+    friction_upper: wp.vec3,
+):
+    """Apply the conditions of all domain faces that contain a node."""
+    for axis in range(3):
+        normal = wp.vec3(0.0)
+        if node[axis] == 0:
+            normal[axis] = 1.0
+            v = _apply_wall(v, normal, condition_lower[axis], friction_lower[axis])
+        elif node[axis] == cell_counts[axis] + 1:
+            normal[axis] = -1.0
+            v = _apply_wall(v, normal, condition_upper[axis], friction_upper[axis])
+    return v
+
+
+@wp.kernel
+def update_grid_velocity(
+    grid: GridData,
+    grid_mass: wp.array3d[float],
+    grid_momentum: wp.array3d[wp.vec3],
+    grid_force: wp.array3d[wp.vec3],
+    dt: float,
+    local_damping: float,
+    inv_mass_scaling: float,
+    condition_lower: wp.vec3i,
+    condition_upper: wp.vec3i,
+    friction_lower: wp.vec3,
+    friction_upper: wp.vec3,
+    grid_velocity: wp.array3d[wp.vec3],
+    grid_velocity_new: wp.array3d[wp.vec3],
+):
+    """Integrate the nodal momentum with local damping and apply the domain-face conditions."""
+    i, j, k = wp.tid()
+    mass = grid_mass[i, j, k]
+    if mass <= 0.0:
+        grid_velocity[i, j, k] = wp.vec3(0.0)
+        grid_velocity_new[i, j, k] = wp.vec3(0.0)
+        return
+
+    v = grid_momentum[i, j, k] / mass
+    f = grid_force[i, j, k]
+    if local_damping > 0.0:
+        # Cundall's local damping opposes the velocity with a fraction of the unbalanced force.
+        for axis in range(3):
+            f[axis] = f[axis] - local_damping * wp.abs(f[axis]) * wp.sign(v[axis])
+    v_new = v + f * (dt * inv_mass_scaling / mass)
+    grid_velocity[i, j, k] = v
+    grid_velocity_new[i, j, k] = apply_domain_boundaries(
+        v_new,
+        wp.vec3i(i, j, k),
+        grid.cell_counts,
+        condition_lower,
+        condition_upper,
+        friction_lower,
+        friction_upper,
+    )
+
+
+@wp.kernel
+def grid_to_particle(
+    grid: GridData,
+    grid_velocity: wp.array3d[wp.vec3],
+    grid_velocity_new: wp.array3d[wp.vec3],
+    particle_flags: wp.array[wp.int32],
+    dt: float,
+    apic: int,
+    flip_fraction: float,
+    particle_q: wp.array[wp.vec3],
+    particle_qd: wp.array[wp.vec3],
+    particle_qd_grad: wp.array[wp.mat33],
+    particle_q_new: wp.array[wp.vec3],
+):
+    """Gather particle velocities and affine velocities and advect the particle positions."""
+    p = wp.tid()
+    if not _is_simulated(particle_flags[p]):
+        return
+
+    x = particle_q[p]
+    xi = _grid_coordinates(grid, x)
+    cx, wx, _dwx, px = _axis_basis(xi[0], grid.cell_counts[0])
+    cy, wy, _dwy, py = _axis_basis(xi[1], grid.cell_counts[1])
+    cz, wz, _dwz, pz = _axis_basis(xi[2], grid.cell_counts[2])
+
+    v_pic = wp.vec3(0.0)
+    dv = wp.vec3(0.0)
+    b = wp.mat33(0.0)
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                w = wx[i] * wy[j] * wz[k]
+                v_node = grid_velocity_new[cx + i, cy + j, cz + k]
+                offset = wp.vec3(px[i] - xi[0], py[j] - xi[1], pz[k] - xi[2]) * grid.cell_size
+                v_pic += w * v_node
+                dv += w * (v_node - grid_velocity[cx + i, cy + j, cz + k])
+                b += wp.outer(w * v_node, offset)
+
+    if apic != 0:
+        # B D^-1 with the diagonal inertia D of the tensor-product basis (Jiang et al. 2015).
+        inertia = wp.vec3(0.0)
+        for i in range(3):
+            inertia[0] += wx[i] * (px[i] - xi[0]) * (px[i] - xi[0])
+            inertia[1] += wy[i] * (py[i] - xi[1]) * (py[i] - xi[1])
+            inertia[2] += wz[i] * (pz[i] - xi[2]) * (pz[i] - xi[2])
+        h2 = grid.cell_size * grid.cell_size
+        inv_inertia = wp.vec3(
+            1.0 / (wp.max(inertia[0], _MIN_APIC_INERTIA) * h2),
+            1.0 / (wp.max(inertia[1], _MIN_APIC_INERTIA) * h2),
+            1.0 / (wp.max(inertia[2], _MIN_APIC_INERTIA) * h2),
+        )
+        particle_qd_grad[p] = b * wp.diag(inv_inertia)
+
+    particle_qd[p] = (1.0 - flip_fraction) * v_pic + flip_fraction * (particle_qd[p] + dv)
+    particle_q_new[p] = x + dt * v_pic
+
+
+@wp.kernel
+def particle_to_grid_momentum(
+    grid: GridData,
+    particle_q: wp.array[wp.vec3],
+    particle_qd: wp.array[wp.vec3],
+    particle_qd_grad: wp.array[wp.mat33],
+    particle_mass: wp.array[float],
+    particle_flags: wp.array[wp.int32],
+    apic: int,
+    grid_momentum: wp.array3d[wp.vec3],
+):
+    """Scatter the updated particle momentum to the grid for the modified update-stress-last scheme."""
+    p = wp.tid()
+    if not _is_simulated(particle_flags[p]):
+        return
+
+    xi = _grid_coordinates(grid, particle_q[p])
+    cx, wx, _dwx, px = _axis_basis(xi[0], grid.cell_counts[0])
+    cy, wy, _dwy, py = _axis_basis(xi[1], grid.cell_counts[1])
+    cz, wz, _dwz, pz = _axis_basis(xi[2], grid.cell_counts[2])
+
+    mass = particle_mass[p]
+    velocity = particle_qd[p]
+    affine = wp.mat33(0.0)
+    if apic != 0:
+        affine = particle_qd_grad[p]
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                w = wx[i] * wy[j] * wz[k]
+                offset = wp.vec3(px[i] - xi[0], py[j] - xi[1], pz[k] - xi[2]) * grid.cell_size
+                wp.atomic_add(grid_momentum, cx + i, cy + j, cz + k, (w * mass) * (velocity + affine * offset))
+
+
+@wp.kernel
+def normalize_grid_momentum(
+    grid: GridData,
+    grid_mass: wp.array3d[float],
+    grid_momentum: wp.array3d[wp.vec3],
+    condition_lower: wp.vec3i,
+    condition_upper: wp.vec3i,
+    friction_lower: wp.vec3,
+    friction_upper: wp.vec3,
+    grid_velocity: wp.array3d[wp.vec3],
+):
+    """Convert remapped nodal momentum to velocity and apply the domain-face conditions."""
+    i, j, k = wp.tid()
+    mass = grid_mass[i, j, k]
+    if mass <= 0.0:
+        grid_velocity[i, j, k] = wp.vec3(0.0)
+        return
+    grid_velocity[i, j, k] = apply_domain_boundaries(
+        grid_momentum[i, j, k] / mass,
+        wp.vec3i(i, j, k),
+        grid.cell_counts,
+        condition_lower,
+        condition_upper,
+        friction_lower,
+        friction_upper,
+    )
+
+
+@wp.kernel
+def update_particle_stress(
+    grid: GridData,
+    grid_velocity: wp.array3d[wp.vec3],
+    particle_flags: wp.array[wp.int32],
+    material_model: wp.array[wp.int32],
+    young_modulus: wp.array[float],
+    poisson_ratio: wp.array[float],
+    friction_angle: wp.array[float],
+    dilatancy_angle: wp.array[float],
+    cohesion: wp.array[float],
+    tensile_strength: wp.array[float],
+    particle_q_new: wp.array[wp.vec3],
+    dt: float,
+    particle_q: wp.array[wp.vec3],
+    particle_stress: wp.array[wp.mat33],
+    particle_plastic_strain: wp.array[float],
+    particle_volume_ratio: wp.array[float],
+):
+    """Update stress and volume from the grid velocity gradient, then move the particles."""
+    p = wp.tid()
+    if not _is_simulated(particle_flags[p]):
+        return
+
+    xi = _grid_coordinates(grid, particle_q[p])
+    cx, wx, dwx, _px = _axis_basis(xi[0], grid.cell_counts[0])
+    cy, wy, dwy, _py = _axis_basis(xi[1], grid.cell_counts[1])
+    cz, wz, dwz, _pz = _axis_basis(xi[2], grid.cell_counts[2])
+
+    velocity_gradient = wp.mat33(0.0)
+    for i in range(3):
+        for j in range(3):
+            for k in range(3):
+                grad = wp.vec3(dwx[i] * wy[j] * wz[k], wx[i] * dwy[j] * wz[k], wx[i] * wy[j] * dwz[k])
+                velocity_gradient += wp.outer(grid_velocity[cx + i, cy + j, cz + k], grad)
+    velocity_gradient = velocity_gradient * grid.inv_cell_size
+
+    stress, plastic_strain = update_stress(
+        particle_stress[p],
+        velocity_gradient,
+        dt,
+        material_model[p],
+        young_modulus[p],
+        poisson_ratio[p],
+        friction_angle[p],
+        dilatancy_angle[p],
+        cohesion[p],
+        tensile_strength[p],
+    )
+    particle_stress[p] = stress
+    particle_plastic_strain[p] += plastic_strain
+    identity = wp.identity(n=3, dtype=float)
+    particle_volume_ratio[p] *= wp.max(wp.determinant(identity + dt * velocity_gradient), 1.0e-6)
+
+    upper = (
+        grid.lower
+        + wp.vec3(float(grid.cell_counts[0]), float(grid.cell_counts[1]), float(grid.cell_counts[2])) * grid.cell_size
+    )
+    particle_q[p] = wp.min(wp.max(particle_q_new[p], grid.lower), upper)
+
+
+@wp.kernel
+def initialize_geostatic_stress(
+    particle_q: wp.array[wp.vec3],
+    particle_mass: wp.array[float],
+    particle_radius: wp.array[float],
+    particle_volume_ratio: wp.array[float],
+    particle_flags: wp.array[wp.int32],
+    particle_world: wp.array[wp.int32],
+    friction_angle: wp.array[float],
+    gravity: wp.array[wp.vec3],
+    surface_height: float,
+    k0: float,
+    density: float,
+    particle_stress: wp.array[wp.mat33],
+):
+    """Assign at-rest stresses below a horizontal surface; negative ``k0`` or ``density`` select per-particle values."""
+    p = wp.tid()
+    if not _is_simulated(particle_flags[p]):
+        return
+    g = gravity[particle_world[p]]
+    g_norm = wp.length(g)
+    if g_norm <= 0.0:
+        particle_stress[p] = wp.mat33(0.0)
+        return
+    down = g / g_norm
+    depth = wp.max(surface_height + wp.dot(particle_q[p], down), 0.0)
+    rho = density
+    if rho < 0.0:
+        rho = particle_mass[p] / particle_volume(particle_radius[p], particle_volume_ratio[p])
+    ratio = k0
+    if ratio < 0.0:
+        # Jaky (1944)
+        ratio = 1.0 - wp.sin(friction_angle[p])
+    vertical = -rho * g_norm * depth
+    horizontal = ratio * vertical
+    particle_stress[p] = horizontal * wp.identity(n=3, dtype=float) + (vertical - horizontal) * wp.outer(down, down)
+
+
+@wp.kernel
+def reset_particle_history(
+    particle_world: wp.array[wp.int32],
+    world_mask: wp.array[wp.bool],
+    particle_stress: wp.array[wp.mat33],
+    particle_plastic_strain: wp.array[float],
+    particle_qd_grad: wp.array[wp.mat33],
+    particle_volume_ratio: wp.array[float],
+):
+    """Clear the stress and deformation history of the particles in the selected worlds."""
+    p = wp.tid()
+    if world_mask:
+        world = particle_world[p]
+        if world < 0:
+            world = world_mask.shape[0] - 1
+        if not world_mask[world]:
+            return
+    particle_stress[p] = wp.mat33(0.0)
+    particle_plastic_strain[p] = 0.0
+    particle_qd_grad[p] = wp.mat33(0.0)
+    particle_volume_ratio[p] = 1.0

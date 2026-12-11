@@ -86,6 +86,15 @@ Supported Features
      - Soft bodies
      - Differentiable
      - Deterministic :sup:`3`
+   * - :class:`~newton.solvers.SolverExplicitMPM`
+     - Explicit
+     - ❌
+     - ❌
+     - ✅
+     - ❌
+     - ❌
+     - ❌
+     - ❌
    * - :class:`~newton.solvers.SolverFeatherstone`
      - Semi-implicit
      - ✅
@@ -190,6 +199,9 @@ Supported Features
 .. experimental::
     :class:`~newton.solvers.SolverVBD`'s public API and behavior may change without prior notice.
 
+.. experimental::
+    :class:`~newton.solvers.SolverExplicitMPM`'s public API and behavior may change without prior notice.
+
 .. _Contact material support:
 
 Contact Material Support
@@ -289,7 +301,8 @@ The maximal-coordinate solvers (:class:`~newton.solvers.SolverSemiImplicit`,
 enforce joints as pairwise body constraints but do not use the articulation kinematic-tree structure.
 :class:`~newton.solvers.SolverVBD` supports a subset of joint types through maximal-coordinate
 constraints, using a compliant augmented-Lagrangian (ALM) formulation.
-:class:`~newton.solvers.SolverStyle3D` and :class:`~newton.solvers.SolverImplicitMPM` do not support joints.
+:class:`~newton.solvers.SolverStyle3D`, :class:`~newton.solvers.SolverImplicitMPM`, and
+:class:`~newton.solvers.SolverExplicitMPM` do not support joints.
 
 **Joint types**
 
