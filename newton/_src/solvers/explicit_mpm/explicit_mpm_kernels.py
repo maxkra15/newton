@@ -50,7 +50,7 @@ from ...geometry.kernels import (
     sdf_sphere_grad,
 )
 from ...math import velocity_at_point
-from .mohr_coulomb import update_stress
+from .mohr_coulomb import elastic_trial_stress, return_to_yield_surface, viscoplastic_relaxation
 
 BOUNDARY_FREE = wp.constant(0)
 BOUNDARY_FIXED = wp.constant(1)
@@ -194,12 +194,16 @@ def particle_to_grid(
     grid_mass: wp.array3d[float],
     grid_momentum: wp.array3d[wp.vec3],
     grid_force: wp.array3d[wp.vec3],
+    grid_kinematic_weight: wp.array3d[float],
+    grid_kinematic_velocity: wp.array3d[wp.vec3],
 ):
     """Scatter particle mass, momentum, and internal and external forces to the grid.
 
     A positive ``impulse_dt`` adds the force impulse over that time to the
     momentum instead of scattering the forces, which saves three of seven
     atomic additions per node when no step needs the forces separately.
+    Kinematic (zero-mass) particles scatter their weighted velocity to the
+    kinematic arrays instead, which are empty when the model has none.
     """
     p = wp.tid()
     if not _is_simulated(particle_flags[p]):
@@ -215,6 +219,16 @@ def particle_to_grid(
     affine = wp.mat33(0.0)
     if apic != 0:
         affine = particle_qd_grad[p]
+    if mass <= 0.0:
+        if grid_kinematic_weight:
+            for i in range(3):
+                for j in range(3):
+                    for k in range(3):
+                        w = wx[i] * wy[j] * wz[k]
+                        offset = wp.vec3(px[i] - xi[0], py[j] - xi[1], pz[k] - xi[2]) * grid.cell_size
+                        wp.atomic_add(grid_kinematic_weight, cx + i, cy + j, cz + k, w)
+                        wp.atomic_add(grid_kinematic_velocity, cx + i, cy + j, cz + k, w * (velocity + affine * offset))
+        return
     # Internal force -V sigma grad(N) and the external force distributed with N.
     stress_volume = particle_stress[p] * (
         -particle_volume(particle_radius[p], particle_volume_ratio[p]) * grid.inv_cell_size
@@ -297,6 +311,27 @@ def apply_domain_boundaries(
     return v
 
 
+@wp.func
+def _kinematic_velocity(
+    grid_kinematic_weight: wp.array3d[float],
+    grid_kinematic_velocity: wp.array3d[wp.vec3],
+    i: int,
+    j: int,
+    k: int,
+    plane_strain_axis: int,
+    grid_velocity: wp.array3d[wp.vec3],
+):
+    """Write the prescribed velocity of a node that kinematic particles touch and return whether there is one."""
+    prescribed = bool(False)
+    if grid_kinematic_weight:
+        weight = grid_kinematic_weight[i, j, k]
+        if weight > 0.0:
+            v = grid_kinematic_velocity[i, j, k] / weight
+            grid_velocity[i, j, k] = _plane_strain_vector(v, plane_strain_axis)
+            prescribed = True
+    return prescribed
+
+
 @wp.kernel
 def update_grid_velocity(
     grid: GridData,
@@ -313,6 +348,8 @@ def update_grid_velocity(
     friction_lower: wp.vec3,
     friction_upper: wp.vec3,
     plane_strain_axis: int,
+    grid_kinematic_weight: wp.array3d[float],
+    grid_kinematic_velocity: wp.array3d[wp.vec3],
     grid_velocity: wp.array3d[wp.vec3],
     grid_velocity_new: wp.array3d[wp.vec3],
 ):
@@ -322,9 +359,13 @@ def update_grid_velocity(
     impulse and the grid force array is not read. Local damping skips the
     components normal to the slip and fixed faces of a node, and nodes on
     friction faces or in contact with shapes: damping their forces would
-    change the Coulomb friction limits.
+    change the Coulomb friction limits. Nodes that kinematic particles touch
+    take their weighted mean velocity, as if those particles had infinite mass.
     """
     i, j, k = wp.tid()
+    if _kinematic_velocity(grid_kinematic_weight, grid_kinematic_velocity, i, j, k, plane_strain_axis, grid_velocity):
+        grid_velocity_new[i, j, k] = grid_velocity[i, j, k]
+        return
     mass = grid_mass[i, j, k]
     if mass <= 0.0:
         grid_velocity[i, j, k] = wp.vec3(0.0)
@@ -525,6 +566,8 @@ def collide_grid_with_shapes(
     friction_scale: float,
     plane_strain_axis: int,
     grid_velocity: wp.array3d[wp.vec3],
+    grid_impulse: wp.array3d[wp.vec3],
+    grid_impulse_shape: wp.array3d[wp.int32],
 ):
     """Stop grid nodes of touching material from moving into collider shapes, with Coulomb friction.
 
@@ -534,6 +577,10 @@ def collide_grid_with_shapes(
     before it reaches the shape; including nodes outside the shape spreads the
     contact force of resting material over the nodes whose basis functions
     overlap the surface. ``friction_scale`` zero applies the normal constraint only.
+
+    Non-empty ``grid_impulse`` accumulates the impulse that each node exerts
+    on the shapes, the nodal mass times the velocity the contacts remove, and
+    ``grid_impulse_shape`` records the shape of the node's last contact.
     """
     i, j, k = wp.tid()
     if grid_mass[i, j, k] <= 0.0 or grid_contact[i, j, k] == 0:
@@ -558,7 +605,11 @@ def collide_grid_with_shapes(
                 vt = vt * wp.max(
                     0.0, 1.0 + friction_scale * colliders.shape_material_mu[colliders.shapes[c]] * vn / vt_norm
                 )
-            v = shape_velocity + vt
+            v_contact = shape_velocity + vt
+            if grid_impulse:
+                grid_impulse[i, j, k] += grid_mass[i, j, k] * (v - v_contact)
+                grid_impulse_shape[i, j, k] = colliders.shapes[c]
+            v = v_contact
     grid_velocity[i, j, k] = _plane_strain_vector(v, plane_strain_axis)
 
 
@@ -568,6 +619,7 @@ def grid_to_particle(
     grid_velocity: wp.array3d[wp.vec3],
     grid_velocity_new: wp.array3d[wp.vec3],
     particle_flags: wp.array[wp.int32],
+    particle_mass: wp.array[float],
     dt: float,
     apic: int,
     flip_fraction: float,
@@ -577,12 +629,18 @@ def grid_to_particle(
     particle_qd_grad: wp.array[wp.mat33],
     particle_q_new: wp.array[wp.vec3],
 ):
-    """Gather particle velocities and affine velocities and advect the particle positions."""
+    """Gather particle velocities and affine velocities and advect the particle positions.
+
+    Kinematic (zero-mass) particles keep their velocity and move with it.
+    """
     p = wp.tid()
     if not _is_simulated(particle_flags[p]):
         return
 
     x = particle_q[p]
+    if particle_mass[p] <= 0.0:
+        particle_q_new[p] = x + dt * particle_qd[p]
+        return
     xi = _grid_coordinates(grid, x)
     cx, wx, _dwx, px = _axis_basis(xi[0], grid.cell_counts[0])
     cy, wy, _dwy, py = _axis_basis(xi[1], grid.cell_counts[1])
@@ -666,14 +724,19 @@ def normalize_grid_momentum(
     friction_lower: wp.vec3,
     friction_upper: wp.vec3,
     plane_strain_axis: int,
+    grid_kinematic_weight: wp.array3d[float],
+    grid_kinematic_velocity: wp.array3d[wp.vec3],
     grid_velocity: wp.array3d[wp.vec3],
 ):
     """Convert remapped nodal momentum to velocity and apply the normal constraints of the domain faces.
 
     Friction already acted on the momentum update that the particles carry,
-    so it is not applied to the remapped velocities again.
+    so it is not applied to the remapped velocities again. Nodes that
+    kinematic particles touch keep the prescribed velocity.
     """
     i, j, k = wp.tid()
+    if _kinematic_velocity(grid_kinematic_weight, grid_kinematic_velocity, i, j, k, plane_strain_axis, grid_velocity):
+        return
     mass = grid_mass[i, j, k]
     if mass <= 0.0:
         grid_velocity[i, j, k] = wp.vec3(0.0)
@@ -696,6 +759,7 @@ def update_particle_stress(
     grid: GridData,
     grid_velocity: wp.array3d[wp.vec3],
     particle_flags: wp.array[wp.int32],
+    particle_mass: wp.array[float],
     material_model: wp.array[wp.int32],
     young_modulus: wp.array[float],
     poisson_ratio: wp.array[float],
@@ -703,8 +767,10 @@ def update_particle_stress(
     dilatancy_angle: wp.array[float],
     cohesion: wp.array[float],
     tensile_strength: wp.array[float],
+    viscosity: wp.array[float],
     particle_q_new: wp.array[wp.vec3],
     dt: float,
+    max_volume_ratio: float,
     plane_strain_axis: int,
     particle_q: wp.array[wp.vec3],
     particle_qd: wp.array[wp.vec3],
@@ -715,12 +781,18 @@ def update_particle_stress(
 ):
     """Update stress and volume from the grid velocity gradient, then move the particles.
 
+    Volume ratios stop growing at ``max_volume_ratio``, which bounds the
+    stiffness of dilated particles (see ``SolverExplicitMPM.Config.max_volume_ratio``).
+
     Particles that would leave the domain stay on its faces and lose their
     outward velocity component, including the matching row of their affine
     velocity, so that they do not keep driving the face nodes outward.
     """
     p = wp.tid()
     if not _is_simulated(particle_flags[p]):
+        return
+    if particle_mass[p] <= 0.0:
+        particle_q[p] = particle_q_new[p]
         return
 
     xi = _grid_coordinates(grid, particle_q[p])
@@ -736,10 +808,9 @@ def update_particle_stress(
                 velocity_gradient += wp.outer(grid_velocity[cx + i, cy + j, cz + k], grad)
     velocity_gradient = _plane_strain_matrix(velocity_gradient * grid.inv_cell_size, plane_strain_axis)
 
-    stress, plastic_strain = update_stress(
-        particle_stress[p],
-        velocity_gradient,
-        dt,
+    trial = elastic_trial_stress(particle_stress[p], velocity_gradient, dt, young_modulus[p], poisson_ratio[p])
+    returned, plastic_strain = return_to_yield_surface(
+        trial,
         material_model[p],
         young_modulus[p],
         poisson_ratio[p],
@@ -748,10 +819,14 @@ def update_particle_stress(
         cohesion[p],
         tensile_strength[p],
     )
+    stress, plastic_strain = viscoplastic_relaxation(
+        trial, returned, plastic_strain, dt, viscosity[p], young_modulus[p], poisson_ratio[p]
+    )
     particle_stress[p] = stress
     particle_plastic_strain[p] += plastic_strain
     identity = wp.identity(n=3, dtype=float)
-    particle_volume_ratio[p] *= wp.max(wp.determinant(identity + dt * velocity_gradient), 1.0e-6)
+    volume_ratio = particle_volume_ratio[p] * wp.max(wp.determinant(identity + dt * velocity_gradient), 1.0e-6)
+    particle_volume_ratio[p] = wp.min(volume_ratio, wp.max(max_volume_ratio, particle_volume_ratio[p]))
 
     upper = (
         grid.lower

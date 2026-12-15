@@ -201,6 +201,28 @@ def test_tension_cutoff(test, device):
     np.testing.assert_allclose(stress[1], strength * np.eye(3), atol=1.0e-4 * strength)
 
 
+def test_shear_yield_with_large_tension_cutoff(test, device):
+    """Yield in shear with zero friction angle under a finite tension cut-off far beyond the stresses.
+
+    With zero friction angle and cohesion, sheared material keeps no deviatoric stress; with cohesion
+    ``c``, the principal stress difference stops at ``2 c`` (Tresca). A tensile strength of 1e15 Pa
+    stands for material that resists any tension and must not change either.
+    """
+    cohesion = 1.0e3
+    shear = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    confined = _isotropic(_PRESSURE)
+    paths = [
+        {"direction": shear, "initial_stress": confined, "tensile_strength": 1.0e15},
+        {"direction": shear, "initial_stress": confined, "cohesion": cohesion, "tensile_strength": 1.0e15},
+    ]
+    stress, plastic_strain = _run_paths(device, paths, friction_angle=0.0)
+    np.testing.assert_allclose(stress[0], confined, atol=1.0e-5 * _PRESSURE)
+    principal = np.linalg.eigvalsh(stress[1])
+    test.assertAlmostEqual(principal[-1] - principal[0], 2.0 * cohesion, delta=1.0e-3 * cohesion)
+    test.assertAlmostEqual(np.trace(stress[1]) / 3.0, -_PRESSURE, delta=1.0e-5 * _PRESSURE)
+    test.assertGreater(plastic_strain[0], 0.01)
+
+
 def test_spin_rotates_stress(test, device):
     """Rotate the stress with the material under a pure spin, preserving its invariants.
 
@@ -234,6 +256,7 @@ for name, func in (
     ("test_plane_strain_path_reaches_friction_angle", test_plane_strain_path_reaches_friction_angle),
     ("test_apex_return", test_apex_return),
     ("test_tension_cutoff", test_tension_cutoff),
+    ("test_shear_yield_with_large_tension_cutoff", test_shear_yield_with_large_tension_cutoff),
     ("test_spin_rotates_stress", test_spin_rotates_stress),
 ):
     add_function_test(TestExplicitMPMMohrCoulomb, name, func, devices=devices)

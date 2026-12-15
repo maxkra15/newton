@@ -47,6 +47,7 @@ _MATERIAL_ATTRIBUTES = (
     "dilatancy_angle",
     "cohesion",
     "tensile_strength",
+    "viscosity",
     "material_model",
 )
 
@@ -164,6 +165,12 @@ class SolverExplicitMPM(SolverBase):
     neither moves bodies nor applies forces to them, so the coupling is
     one-way. ``contacts`` and ``control`` are ignored.
 
+    Particles with zero mass are kinematic, as in
+    :class:`~newton.solvers.SolverImplicitMPM`: they keep the velocity given
+    to them, move with it, and impose it with their affine velocity on the
+    grid nodes they touch, as if their mass were infinite. Use them for
+    prescribed motions such as clamped or driven parts of a body.
+
     :meth:`step` launches kernels only, without host synchronization or
     allocation, so it can be captured in a CUDA graph for a fixed ``dt``.
     Atomic accumulation on the grid makes results nondeterministic at the
@@ -199,8 +206,9 @@ class SolverExplicitMPM(SolverBase):
           1795-1807.
 
     Args:
-        model: The model to simulate. Its particles must have positive mass
-            and radius and lie inside the domain.
+        model: The model to simulate. Its particles must have nonnegative
+            mass, positive radius, and lie inside the domain; particles with
+            zero mass are kinematic (see above).
         config: Solver configuration.
 
     Raises:
@@ -384,6 +392,20 @@ class SolverExplicitMPM(SolverBase):
         above one only for quasi-static problems.
         """
 
+        max_volume_ratio: float = 1.5
+        """Largest particle volume ratio ``explicit_mpm:particle_volume_ratio``, at least one.
+
+        A particle's internal force scales with its current volume, so a
+        dilated particle acts stiffer, with a wave speed that grows with the
+        square root of its volume ratio, while the substep follows the
+        reference density. Unbounded dilation, as where material separates or
+        slides past a sharp collider edge, would therefore break the stability
+        of the explicit integration. Volumes stop growing at this ratio, which
+        keeps the effective wave speed within the stability margin of the
+        default :attr:`courant_number`; ``(0.72 / (0.7 * courant_number))^2``
+        bounds stable values. Use ``inf`` to remove the bound.
+        """
+
         plane_strain_axis: int | None = None
         """Axis (0, 1, or 2) normal to the plane of a plane-strain analysis, or ``None`` for 3D.
 
@@ -425,6 +447,12 @@ class SolverExplicitMPM(SolverBase):
             - ``explicit_mpm:tensile_strength``: Tension cut-off on the major
               principal stress [Pa], default 0; values at or above the apex
               ``c cot(phi)`` disable the cut-off.
+            - ``explicit_mpm:viscosity``: Viscosity of plastic flow [Pa s],
+              default 0. Positive values relax the stress toward the yield
+              surface over the time ``viscosity / G`` (Duvaut-Lions), a
+              Bingham overstress of about ``2 viscosity`` times the plastic
+              strain rate; with zero friction angle and cohesion, a Maxwell
+              fluid with this viscosity. Ignored by elastic particles.
             - ``explicit_mpm:material_model``: :class:`MaterialModel` value,
               default :attr:`MaterialModel.MOHR_COULOMB`.
 
@@ -449,6 +477,7 @@ class SolverExplicitMPM(SolverBase):
             ("dilatancy_angle", wp.float32, 0.0),
             ("cohesion", wp.float32, 0.0),
             ("tensile_strength", wp.float32, 0.0),
+            ("viscosity", wp.float32, 0.0),
             ("material_model", wp.int32, int(cls.MaterialModel.MOHR_COULOMB)),
         )
         for name, dtype, default in material_defaults:
@@ -502,6 +531,7 @@ class SolverExplicitMPM(SolverBase):
             )
 
         self._particle_world = int(particle_worlds.max())
+        self._collider_model = model
         self._configure(config)
         self._validate_particles()
         self._critical_time_step = self._compute_critical_time_step()
@@ -518,6 +548,33 @@ class SolverExplicitMPM(SolverBase):
             # Flags of the nodes that carry particles touching a collider shape.
             self._grid_contact = wp.zeros(shape, dtype=wp.int32)
             self._particle_q_new = wp.zeros(self._particle_count, dtype=wp.vec3)
+            self._grid_impulse = wp.zeros(shape, dtype=wp.vec3)
+            self._grid_impulse_shape = wp.full(shape, -1, dtype=wp.int32)
+            self._grid_node_position = wp.array(self._node_positions(), dtype=wp.vec3)
+        self._allocate_kinematic_grid()
+
+    def _node_positions(self) -> np.ndarray:
+        """World positions of the grid nodes; the outer layers hold the extra nodes of the clamped basis."""
+        h = self._grid.cell_size
+        axes = []
+        for axis in range(3):
+            n = int(self._grid.cell_counts[axis])
+            coordinate = np.arange(n + 2, dtype=np.float64) - 0.5
+            coordinate[0], coordinate[-1] = 0.0, float(n)
+            axes.append(self._domain_lower[axis] + h * coordinate)
+        return np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).astype(np.float32)
+
+    def _allocate_kinematic_grid(self) -> None:
+        """Allocate the grid arrays of kinematic particles if the model has any, else drop them."""
+        simulated = self._simulated_particles()
+        has_kinematic = bool(np.any(self.model.particle_mass.numpy()[simulated] <= 0.0))
+        if not has_kinematic:
+            self._grid_kinematic_weight = None
+            self._grid_kinematic_velocity = None
+        elif getattr(self, "_grid_kinematic_weight", None) is None:
+            shape = self._grid_mass.shape
+            self._grid_kinematic_weight = wp.zeros(shape, dtype=float, device=self.model.device)
+            self._grid_kinematic_velocity = wp.zeros(shape, dtype=wp.vec3, device=self.model.device)
 
     def _configure(self, config: Config) -> None:
         """Validate the configuration and derive the grid geometry."""
@@ -593,6 +650,8 @@ class SolverExplicitMPM(SolverBase):
             raise ValueError(f"local_damping must be between 0 and 1, got {config.local_damping}.")
         if not (math.isfinite(config.mass_scaling) and config.mass_scaling > 0.0):
             raise ValueError(f"mass_scaling must be positive and finite, got {config.mass_scaling}.")
+        if math.isnan(config.max_volume_ratio) or config.max_volume_ratio < 1.0:
+            raise ValueError(f"max_volume_ratio must be at least one, got {config.max_volume_ratio}.")
 
         self._domain_lower = lower
         self._domain_upper = lower + cell_counts * h
@@ -612,13 +671,14 @@ class SolverExplicitMPM(SolverBase):
         self._substep_dt = None if config.substep_dt is None else float(config.substep_dt)
         self._local_damping = float(config.local_damping)
         self._mass_scaling = float(config.mass_scaling)
+        self._max_volume_ratio = min(float(config.max_volume_ratio), 3.0e38)
         self._plane_strain_axis = -1 if plane_strain_axis is None else int(plane_strain_axis)
         # Local damping and FLIP need the nodal forces apart from the momentum.
         self._forces_in_momentum = self._local_damping == 0.0 and self._flip_fraction == 0.0
 
     def _find_collider_shapes(self) -> wp.array[wp.int32] | None:
         """Return the shapes that particles collide with, or ``None`` if there are none."""
-        model = self.model
+        model = self._collider_model
         if not model.shape_count:
             return None
         flags = model.shape_flags.numpy()
@@ -663,7 +723,7 @@ class SolverExplicitMPM(SolverBase):
         radius = model.particle_radius.numpy()[simulated]
         position = model.particle_q.numpy()[simulated]
         checks = (
-            ("particle_mass", mass, np.isfinite(mass) & (mass > 0.0), "positive"),
+            ("particle_mass", mass, np.isfinite(mass) & (mass >= 0.0), "nonnegative"),
             ("particle_radius", radius, np.isfinite(radius) & (radius > 0.0), "positive"),
         )
         young = values("young_modulus")
@@ -672,6 +732,7 @@ class SolverExplicitMPM(SolverBase):
         dilatancy = values("dilatancy_angle")
         cohesion = values("cohesion")
         tensile = values("tensile_strength")
+        viscosity = values("viscosity")
         material = values("material_model")
         checks += (
             ("explicit_mpm:young_modulus", young, np.isfinite(young) & (young > 0.0), "positive and finite"),
@@ -690,6 +751,12 @@ class SolverExplicitMPM(SolverBase):
             ),
             ("explicit_mpm:cohesion", cohesion, np.isfinite(cohesion) & (cohesion >= 0.0), "nonnegative and finite"),
             ("explicit_mpm:tensile_strength", tensile, tensile >= 0.0, "nonnegative"),
+            (
+                "explicit_mpm:viscosity",
+                viscosity,
+                np.isfinite(viscosity) & (viscosity >= 0.0),
+                "nonnegative and finite",
+            ),
             (
                 "explicit_mpm:material_model",
                 material,
@@ -712,7 +779,8 @@ class SolverExplicitMPM(SolverBase):
     def _compute_critical_time_step(self) -> float:
         """Return the stable time step ``0.7 * voxel_size / c_p`` of the stiffest simulated particle [s]."""
         model = self.model
-        simulated = self._simulated_particles()
+        # Kinematic (zero-mass) particles carry no stress and do not limit the time step.
+        simulated = self._simulated_particles() & (model.particle_mass.numpy() > 0.0)
         if not np.any(simulated):
             return math.inf
         attributes = getattr(model, _NAMESPACE)
@@ -791,6 +859,9 @@ class SolverExplicitMPM(SolverBase):
         substep_count = self._substep_count(dt)
         substep_dt = dt / substep_count
         colliders = None if self._collider_shapes is None else self._colliders(state_in)
+        if colliders is not None:
+            self._grid_impulse.zero_()
+            self._grid_impulse_shape.fill_(-1)
         for substep in range(substep_count):
             self._substep(state_in, state_out, attributes_out, colliders, substep_dt, substep * substep_dt)
 
@@ -805,7 +876,7 @@ class SolverExplicitMPM(SolverBase):
         return attributes
 
     def _colliders(self, state_in: State) -> ColliderData:
-        model = self.model
+        model = self._collider_model
         colliders = ColliderData()
         colliders.shapes = self._collider_shapes
         colliders.shape_body = model.shape_body
@@ -824,7 +895,11 @@ class SolverExplicitMPM(SolverBase):
     def _collide_with_shapes(
         self, colliders: ColliderData, velocity: wp.array3d[wp.vec3], elapsed: float, friction_scale: float
     ) -> None:
-        """Apply the shape contacts to grid velocities, with body poses advanced by ``elapsed`` [s]."""
+        """Apply the shape contacts to grid velocities, with body poses advanced by ``elapsed`` [s].
+
+        The frictional pass (``friction_scale`` one) accumulates the contact impulses.
+        """
+        impulses = (self._grid_impulse, self._grid_impulse_shape) if friction_scale > 0.0 else (None, None)
         wp.launch(
             collide_grid_with_shapes,
             dim=self._grid_mass.shape,
@@ -837,8 +912,61 @@ class SolverExplicitMPM(SolverBase):
                 friction_scale,
                 self._plane_strain_axis,
             ],
-            outputs=[velocity],
+            outputs=[velocity, *impulses],
             device=self.model.device,
+        )
+
+    def set_collider_model(self, model: Model | None) -> None:
+        """Collide the particles with the shapes of ``model`` instead of their own model's.
+
+        The shapes are selected as described in the class documentation, from
+        ``model``'s shape flags, worlds, and types. Their bodies move with the
+        ``body_q`` and ``body_qd`` of the states passed to :meth:`step`, which
+        must then have one entry per body of ``model``. This couples particles
+        of one model with the rigid bodies of another, with the reaction
+        impulses of :meth:`collect_collider_impulses`. ``None`` restores the
+        particles' own model.
+
+        Args:
+            model: Model whose shapes particles collide with, on the same device.
+
+        Raises:
+            NotImplementedError: If ``model`` has particle-colliding shapes of
+                unsupported types.
+        """
+        self._collider_model = self.model if model is None else model
+        self._collider_shapes = self._find_collider_shapes()
+
+    @property
+    def collider_body_index(self) -> wp.array[wp.int32]:
+        """Body of each shape of the collider model, ``-1`` for static shapes; indexed by the shape ids of
+        :meth:`collect_collider_impulses`."""
+        return self._collider_model.shape_body
+
+    def collect_collider_impulses(self, state: State | None = None):
+        """Return the impulses that the material exerted on the collider shapes during the last :meth:`step`.
+
+        One entry per grid node: the impulse [N s] that the node exerted on
+        the shapes it touched, summed over the substeps of the step, the
+        node's world position, and the shape of its last contact, or ``-1``
+        for nodes without contact. Dividing the impulses by the step's ``dt``
+        gives mean forces; their moments about a body's center of mass follow
+        from the positions. Returns views of internal arrays that the next
+        step overwrites, without host synchronization.
+
+        Args:
+            state: Ignored; for interface compatibility with
+                :meth:`SolverImplicitMPM.collect_collider_impulses`.
+
+        Returns:
+            Tuple of impulses (``wp.array`` of ``wp.vec3``), positions
+            (``wp.array`` of ``wp.vec3``), and shape indices (``wp.array`` of
+            ``wp.int32``) of equal length.
+        """
+        return (
+            self._grid_impulse.flatten(),
+            self._grid_node_position.flatten(),
+            self._grid_impulse_shape.flatten(),
         )
 
     def _substep(
@@ -857,6 +985,10 @@ class SolverExplicitMPM(SolverBase):
         self._grid_momentum.zero_()
         if not self._forces_in_momentum:
             self._grid_force.zero_()
+        kinematic = (self._grid_kinematic_weight, self._grid_kinematic_velocity)
+        if self._grid_kinematic_weight is not None:
+            self._grid_kinematic_weight.zero_()
+            self._grid_kinematic_velocity.zero_()
         if colliders is not None:
             self._grid_contact.zero_()
             wp.launch(
@@ -885,7 +1017,7 @@ class SolverExplicitMPM(SolverBase):
                 self._apic,
                 dt / self._mass_scaling if self._forces_in_momentum else 0.0,
             ],
-            outputs=[self._grid_mass, self._grid_momentum, self._grid_force],
+            outputs=[self._grid_mass, self._grid_momentum, self._grid_force, *kinematic],
             device=device,
         )
         wp.launch(
@@ -903,6 +1035,7 @@ class SolverExplicitMPM(SolverBase):
                 int(self._forces_in_momentum),
                 *boundaries,
                 self._plane_strain_axis,
+                *kinematic,
             ],
             outputs=[self._grid_velocity, self._grid_velocity_new],
             device=device,
@@ -917,6 +1050,7 @@ class SolverExplicitMPM(SolverBase):
                 self._grid_velocity,
                 self._grid_velocity_new,
                 model.particle_flags,
+                model.particle_mass,
                 dt,
                 self._apic,
                 self._flip_fraction,
@@ -949,7 +1083,7 @@ class SolverExplicitMPM(SolverBase):
             wp.launch(
                 normalize_grid_momentum,
                 dim=grid_shape,
-                inputs=[grid, self._grid_mass, self._grid_momentum, *boundaries, self._plane_strain_axis],
+                inputs=[grid, self._grid_mass, self._grid_momentum, *boundaries, self._plane_strain_axis, *kinematic],
                 outputs=[strain_velocity],
                 device=device,
             )
@@ -964,6 +1098,7 @@ class SolverExplicitMPM(SolverBase):
                 grid,
                 strain_velocity,
                 model.particle_flags,
+                model.particle_mass,
                 material.material_model,
                 material.young_modulus,
                 material.poisson_ratio,
@@ -971,8 +1106,10 @@ class SolverExplicitMPM(SolverBase):
                 material.dilatancy_angle,
                 material.cohesion,
                 material.tensile_strength,
+                material.viscosity,
                 self._particle_q_new,
                 dt,
+                self._max_volume_ratio,
                 self._plane_strain_axis,
             ],
             outputs=[
@@ -1112,6 +1249,7 @@ class SolverExplicitMPM(SolverBase):
             self._raise_if_kinematic_particles()
             self._validate_particles()
             self._critical_time_step = self._compute_critical_time_step()
+            self._allocate_kinematic_grid()
         if flags & _SHAPE_FLAGS:
             self._collider_shapes = self._find_collider_shapes()
 

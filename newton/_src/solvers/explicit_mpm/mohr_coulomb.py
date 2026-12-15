@@ -150,9 +150,9 @@ def mohr_coulomb_return(
         t = wp.min(t, sigma_c / (k - 1.0))
     has_corners = t < _NO_TENSION_LIMIT
 
+    # The tolerance follows the stresses compared, not the cut-off: near the cut-off |s1| is about t, and a
+    # cut-off far beyond the stresses (a material that resists any tension) must not hide yielding.
     scale = wp.max(wp.max(wp.abs(s[0]), wp.abs(s[2])), sigma_c)
-    if has_corners:
-        scale = wp.max(scale, wp.abs(t))
     tol = _RELATIVE_TOLERANCE * scale + 1.0e-20
 
     f1 = k * s[0] - s[2] - sigma_c
@@ -268,6 +268,98 @@ def elastic_moduli(young_modulus: float, poisson_ratio: float):
 
 
 @wp.func
+def elastic_trial_stress(
+    stress: wp.mat33,
+    velocity_gradient: wp.mat33,
+    dt: float,
+    young_modulus: float,
+    poisson_ratio: float,
+):
+    """Rotate ``stress`` with the Hughes-Winget increment of the Jaumann rate and add the linear elastic
+    increment of the strain increment ``dt * sym(L)``."""
+    identity = wp.identity(n=3, dtype=float)
+    spin = (0.5 * dt) * (velocity_gradient - wp.transpose(velocity_gradient))
+    rotation = wp.inverse(identity - 0.5 * spin) * (identity + 0.5 * spin)
+    strain = (0.5 * dt) * (velocity_gradient + wp.transpose(velocity_gradient))
+    lam, two_g = elastic_moduli(young_modulus, poisson_ratio)
+    return rotation * stress * wp.transpose(rotation) + (lam * wp.trace(strain)) * identity + two_g * strain
+
+
+@wp.func
+def return_to_yield_surface(
+    trial: wp.mat33,
+    material_model: int,
+    young_modulus: float,
+    poisson_ratio: float,
+    friction_angle: float,
+    dilatancy_angle: float,
+    cohesion: float,
+    tensile_strength: float,
+):
+    """Return a trial stress to the Mohr-Coulomb yield surface for :data:`MATERIAL_MOHR_COULOMB` particles.
+
+    Returns:
+        The admissible Cauchy stress [Pa] and the increment of equivalent
+        deviatoric plastic strain ``sqrt(2/3 de:de)``.
+    """
+    if material_model != MATERIAL_MOHR_COULOMB:
+        return trial, 0.0
+
+    lam, two_g = elastic_moduli(young_modulus, poisson_ratio)
+    q, d = wp.eig3(trial)
+    s, v0, v1, v2 = _sorted_eigen(q, d)
+    sin_phi = wp.sin(friction_angle)
+    k = (1.0 + sin_phi) / (1.0 - sin_phi)
+    sigma_c = 2.0 * cohesion * wp.sqrt(k)
+    tol = _RELATIVE_TOLERANCE * wp.max(wp.max(wp.abs(s[0]), wp.abs(s[2])), sigma_c)
+    if k * s[0] - s[2] - sigma_c <= tol and s[0] - tensile_strength <= tol:
+        return trial, 0.0
+
+    # The fixed Jacobi sweeps of eig3 occasionally leave off-diagonal residuals of order 1e-4;
+    # a second decomposition of the nearly diagonal matrix removes them.
+    q2, d2 = wp.eig3(wp.transpose(q) * trial * q)
+    s, v0, v1, v2 = _sorted_eigen(q * q2, d2)
+    returned = mohr_coulomb_return(s, lam, two_g, sin_phi, wp.sin(dilatancy_angle), cohesion, tensile_strength)
+
+    # Subtract the plastic correction only, so that decomposition errors scale with it.
+    c = s - returned
+    corrected = trial - (c[0] * wp.outer(v0, v0) + c[1] * wp.outer(v1, v1) + c[2] * wp.outer(v2, v2))
+    c_mean = (c[0] + c[1] + c[2]) / 3.0
+    c_dev = c - wp.vec3(c_mean)
+    plastic_strain = wp.sqrt(2.0 / 3.0) * wp.length(c_dev) / two_g
+    return corrected, plastic_strain
+
+
+@wp.func
+def viscoplastic_relaxation(
+    trial: wp.mat33,
+    returned: wp.mat33,
+    plastic_strain: float,
+    dt: float,
+    viscosity: float,
+    young_modulus: float,
+    poisson_ratio: float,
+):
+    """Relax a trial stress toward its returned stress over the relaxation time ``viscosity / G``.
+
+    The Duvaut-Lions regularization of the plastic return (Simo & Hughes 1998, Computational Inelasticity,
+    section 2.7) with backward Euler: ``sigma = (trial + (dt / tau) returned) / (1 + dt / tau)``. The stress
+    exceeds the yield surface by about ``2 viscosity`` times the plastic strain rate, a Bingham overstress; with
+    zero friction angle and cohesion, the deviatoric stress follows a Maxwell fluid that flows like a Newtonian
+    fluid of this viscosity once its elastic shear has relaxed. Zero viscosity returns ``returned``.
+
+    Returns:
+        The stress [Pa] and the plastic strain increment scaled by the same weight.
+    """
+    if viscosity <= 0.0:
+        return returned, plastic_strain
+    shear_modulus = 0.5 * young_modulus / (1.0 + poisson_ratio)
+    ratio = dt * shear_modulus / viscosity
+    weight = ratio / (1.0 + ratio)
+    return trial + weight * (returned - trial), weight * plastic_strain
+
+
+@wp.func
 def update_stress(
     stress: wp.mat33,
     velocity_gradient: wp.mat33,
@@ -291,35 +383,7 @@ def update_stress(
         The updated Cauchy stress [Pa] and the increment of equivalent
         deviatoric plastic strain ``sqrt(2/3 de:de)``.
     """
-    identity = wp.identity(n=3, dtype=float)
-    spin = (0.5 * dt) * (velocity_gradient - wp.transpose(velocity_gradient))
-    rotation = wp.inverse(identity - 0.5 * spin) * (identity + 0.5 * spin)
-    strain = (0.5 * dt) * (velocity_gradient + wp.transpose(velocity_gradient))
-
-    lam, two_g = elastic_moduli(young_modulus, poisson_ratio)
-    trial = rotation * stress * wp.transpose(rotation) + (lam * wp.trace(strain)) * identity + two_g * strain
-    if material_model != MATERIAL_MOHR_COULOMB:
-        return trial, 0.0
-
-    q, d = wp.eig3(trial)
-    s, v0, v1, v2 = _sorted_eigen(q, d)
-    sin_phi = wp.sin(friction_angle)
-    k = (1.0 + sin_phi) / (1.0 - sin_phi)
-    sigma_c = 2.0 * cohesion * wp.sqrt(k)
-    tol = _RELATIVE_TOLERANCE * wp.max(wp.max(wp.abs(s[0]), wp.abs(s[2])), sigma_c)
-    if k * s[0] - s[2] - sigma_c <= tol and s[0] - tensile_strength <= tol:
-        return trial, 0.0
-
-    # The fixed Jacobi sweeps of eig3 occasionally leave off-diagonal residuals of order 1e-4;
-    # a second decomposition of the nearly diagonal matrix removes them.
-    q2, d2 = wp.eig3(wp.transpose(q) * trial * q)
-    s, v0, v1, v2 = _sorted_eigen(q * q2, d2)
-    returned = mohr_coulomb_return(s, lam, two_g, sin_phi, wp.sin(dilatancy_angle), cohesion, tensile_strength)
-
-    # Subtract the plastic correction only, so that decomposition errors scale with it.
-    c = s - returned
-    corrected = trial - (c[0] * wp.outer(v0, v0) + c[1] * wp.outer(v1, v1) + c[2] * wp.outer(v2, v2))
-    c_mean = (c[0] + c[1] + c[2]) / 3.0
-    c_dev = c - wp.vec3(c_mean)
-    plastic_strain = wp.sqrt(2.0 / 3.0) * wp.length(c_dev) / two_g
-    return corrected, plastic_strain
+    trial = elastic_trial_stress(stress, velocity_gradient, dt, young_modulus, poisson_ratio)
+    return return_to_yield_surface(
+        trial, material_model, young_modulus, poisson_ratio, friction_angle, dilatancy_angle, cohesion, tensile_strength
+    )
