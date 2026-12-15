@@ -57,9 +57,6 @@ BOUNDARY_FIXED = wp.constant(1)
 BOUNDARY_SLIP = wp.constant(2)
 BOUNDARY_FRICTION = wp.constant(3)
 
-_MIN_APIC_INERTIA = wp.constant(1.0e-6)
-"""Lower bound of the APIC inertia tensor diagonal, relative to the squared cell size."""
-
 _CONTACT_RADIUS_FACTOR = wp.constant(1.5)
 """Particles closer to a collider than this factor times their radius touch it."""
 
@@ -660,19 +657,15 @@ def grid_to_particle(
                 b += wp.outer(w * v_node, offset)
 
     if apic != 0:
-        # B D^-1 with the diagonal inertia D of the tensor-product basis (Jiang et al. 2015).
-        inertia = wp.vec3(0.0)
-        for i in range(3):
-            inertia[0] += wx[i] * (px[i] - xi[0]) * (px[i] - xi[0])
-            inertia[1] += wy[i] * (py[i] - xi[1]) * (py[i] - xi[1])
-            inertia[2] += wz[i] * (pz[i] - xi[2]) * (pz[i] - xi[2])
-        h2 = grid.cell_size * grid.cell_size
-        inv_inertia = wp.vec3(
-            1.0 / (wp.max(inertia[0], _MIN_APIC_INERTIA) * h2),
-            1.0 / (wp.max(inertia[1], _MIN_APIC_INERTIA) * h2),
-            1.0 / (wp.max(inertia[2], _MIN_APIC_INERTIA) * h2),
+        # B D^-1 with the interior inertia D = h^2 / 4 of the quadratic B-splines (Jiang et al. 2015). The clamped
+        # basis of a boundary cell has a smaller inertia that vanishes at the face, but dividing by it would let
+        # a particle carry a steep affine velocity of little grid kinetic energy out of the boundary cell, where
+        # the same affine velocity holds up to h^2 / (4 D) times more: an energy source at the walls. The interior
+        # inertia bounds the affine energy by the gathered nodal kinetic energy everywhere and reproduces affine
+        # velocity fields exactly away from the boundary cells.
+        particle_qd_grad[p] = _plane_strain_matrix(
+            b * (4.0 * grid.inv_cell_size * grid.inv_cell_size), plane_strain_axis
         )
-        particle_qd_grad[p] = _plane_strain_matrix(b * wp.diag(inv_inertia), plane_strain_axis)
 
     particle_qd[p] = _plane_strain_vector(
         (1.0 - flip_fraction) * v_pic + flip_fraction * (particle_qd[p] + dv), plane_strain_axis
